@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/relay/channel/maxkb"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -144,11 +145,32 @@ func BelloBuddyAIResponse() gin.HandlerFunc {
 			return
 		}
 		if !c.GetBool("bello_ai_reply") {
-			if common.GetJsonType(result) != "object" {
-				belloReply(c, nil, service.ErrBelloBuddyConfig)
+			var response dto.TextResponse
+			request, ok := common.GetContextKeyType[common.RawMessage](c, "bello_ai_screen_request")
+			var answers map[string]string
+			if ok && common.GetContextKeyInt(c, constant.ContextKeyChannelType) == constant.ChannelTypeTypeSafe {
+				var native struct {
+					Model string `json:"model"`
+					Usage struct {
+						Input  int `json:"input_tokens"`
+						Output int `json:"output_tokens"`
+					} `json:"usage"`
+				}
+				if common.Unmarshal(result, &native) == nil {
+					answers, _ = service.ParseBelloBuddyJevScreenResult(result, request)
+					response.Model = native.Model
+					response.Usage = dto.Usage{PromptTokens: native.Usage.Input, CompletionTokens: native.Usage.Output, TotalTokens: native.Usage.Input + native.Usage.Output, UsageSource: "upstream"}
+				}
+			} else if ok && common.Unmarshal(result, &response) == nil && len(response.Choices) == 1 && response.Choices[0].FinishReason == "stop" {
+				if text, valid := response.Choices[0].Message.Content.(string); valid {
+					answers, _ = service.ParseBelloBuddyScreenResult(text, request)
+				}
+			}
+			if answers == nil {
+				c.JSON(http.StatusBadGateway, gin.H{"success": false, "code": "AI_UPSTREAM_RESPONSE_INVALID", "message": "AI 精筛未返回完整有效的分类结果，本轮保持待处理", "source": "upstream", "request_id": requestID, "retryable": false})
 				return
 			}
-			c.JSON(http.StatusOK, gin.H{"success": true, "data": result, "request_id": requestID})
+			c.JSON(http.StatusOK, gin.H{"success": true, "data": gin.H{"answers": answers, "model": response.Model, "usage": response.Usage}, "request_id": requestID})
 			return
 		}
 		route, ok := common.GetContextKeyType[*service.BelloBuddyAIRoute](c, "bello_ai_route")
@@ -175,9 +197,5 @@ func BelloBuddyAIResponse() gin.HandlerFunc {
 }
 
 func RelayBelloBuddyAI(c *gin.Context) {
-	format := types.RelayFormat(types.RelayFormatTypeSafe)
-	if c.GetBool("bello_ai_reply") || c.GetBool("bello_ai_guidance") {
-		format = types.RelayFormatOpenAI
-	}
-	Relay(c, format)
+	Relay(c, types.RelayFormatOpenAI)
 }

@@ -45,6 +45,7 @@ const (
 
 type ChannelFilter struct {
 	Kind                   ChannelFilterKind
+	BelloBuddyScreen       bool
 	ChannelType            int
 	RequestPath            string
 	TaskPluginKey          string

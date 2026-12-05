@@ -7,17 +7,17 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 )
 
 // SessionCookieOriginGuard protects cookie-authenticated refresh/logout
-// endpoints when secure cookie mode is enabled. In insecure local development
-// mode it preserves the legacy behavior and intentionally performs no Origin
-// validation. It never adds CORS response headers and must not be installed on
-// relay routes.
+// endpoints for secure cookies and explicitly requested desktop sessions.
+// It preserves the legacy browser behavior in HTTP deployments. It never adds
+// CORS response headers and must not be installed on relay routes.
 func SessionCookieOriginGuard() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if !common.SessionCookieSecure {
+		if !common.SessionCookieSecure && !service.DPinDesktopSessionRequested(c.Request) {
 			c.Next()
 			return
 		}

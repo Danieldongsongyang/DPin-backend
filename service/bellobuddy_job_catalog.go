@@ -48,7 +48,7 @@ func resumeJobMapKey(target FeishuArchiveTarget, userID, accountID, jobID int) s
 
 func jobPlatformAccountIdentity(userID int, account *model.BelloBuddyAccount) string {
 	if account.PlatformAccountID == "" {
-		return account.AccountKey
+		return fmt.Sprintf("dpin:%d:boss", userID)
 	}
 	return fmt.Sprintf("dpin:%d:boss:%s", userID, account.PlatformAccountID)
 }
@@ -59,8 +59,7 @@ func validJobPlatformAccountID(value string) bool {
 	return jobPlatformAccountIDPattern.MatchString(value) && !strings.HasPrefix(value, "acc_")
 }
 
-// 本地账号槽位和回执保持各自归属；只在持有 base 租约的 worker 中复用已核验的飞书行。
-// 旧映射已有行时不改指向，避免迁移既有人才关联；没有稳定身份的历史行不能靠名称认领。
+// 应聘者身份仍使用真实招聘账号，不能因共用岗位行而合并其他来源的候选人。
 func (engine *BelloBuddyResumeEngine) jobIdentityMappings(account *model.BelloBuddyAccount, job *model.BelloBuddyJob, userID int) ([]model.BelloBuddyResumeJobMap, map[string]bool, error) {
 	accounts := []model.BelloBuddyAccount{*account}
 	if account.PlatformAccountID != "" {
@@ -89,8 +88,52 @@ func (engine *BelloBuddyResumeEngine) jobIdentityMappings(account *model.BelloBu
 	return mappings, accountKeys, nil
 }
 
+// 岗位去重只看 DPin 用户和平台岗位编号；槽位、电脑及招聘来源不参与。
+// 每个槽位仍保留自己的映射和回执，避免改变已有简历关联。
+func (engine *BelloBuddyResumeEngine) userJobMappings(account *model.BelloBuddyAccount, job *model.BelloBuddyJob, userID int) ([]model.BelloBuddyResumeJobMap, error) {
+	var accounts []model.BelloBuddyAccount
+	if err := engine.DB.Select("id").Where("user_id = ? AND platform = ?", userID, account.Platform).Find(&accounts).Error; err != nil {
+		return nil, err
+	}
+	accountIDs := make([]int, 0, len(accounts))
+	for _, source := range accounts {
+		accountIDs = append(accountIDs, source.ID)
+	}
+	var jobs []model.BelloBuddyJob
+	if err := engine.DB.Where("account_id IN ? AND job_hash = ?", accountIDs, model.BelloBuddyIdentityHash(job.JobID)).Find(&jobs).Error; err != nil {
+		return nil, err
+	}
+	keys := make([]string, 0, len(jobs))
+	for _, source := range jobs {
+		keys = append(keys, resumeJobMapKey(engine.Config.Target, userID, source.AccountID, source.ID))
+	}
+	var mappings []model.BelloBuddyResumeJobMap
+	err := engine.DB.Where("map_key IN ?", keys).Order("id").Find(&mappings).Error
+	return mappings, err
+}
+
+func (engine *BelloBuddyResumeEngine) jobRecordMatchesIdentity(record *FeishuArchiveRecord, job *model.BelloBuddyJob, user *model.User) bool {
+	if record == nil || record.Fields[engine.Config.Target.Fields["hr"]] != user.Username {
+		return false
+	}
+	if value := record.Fields[engine.Config.JobSync.Fields["job_id"]]; value != nil && value != "" && value != job.JobID {
+		return false
+	}
+	if value := record.Fields[engine.Config.JobSync.Fields["platform"]]; value != nil && value != "" && value != "BOSS直聘" {
+		return false
+	}
+	// 历史账号标识只是来源信息；含明确 DPin 用户编号时不能跨用户认领。
+	remoteAccount, _ := record.Fields[engine.Config.JobSync.Fields["account_id"]].(string)
+	if strings.HasPrefix(remoteAccount, "dpin:") {
+		parts := strings.SplitN(remoteAccount, ":", 4)
+		ownerID, err := strconv.Atoi(parts[1])
+		return err == nil && ownerID == user.Id
+	}
+	return true
+}
+
 func (engine *BelloBuddyResumeEngine) shareVerifiedJobFields(account *model.BelloBuddyAccount, job *model.BelloBuddyJob, userID int, mapping *model.BelloBuddyResumeJobMap) error {
-	mappings, _, err := engine.jobIdentityMappings(account, job, userID)
+	mappings, err := engine.userJobMappings(account, job, userID)
 	if err != nil {
 		return err
 	}
@@ -103,13 +146,111 @@ func (engine *BelloBuddyResumeEngine) shareVerifiedJobFields(account *model.Bell
 	return engine.DB.Model(&model.BelloBuddyResumeJobMap{}).Where("id IN ? AND record_id = ?", ids, mapping.RecordID).Update("managed_fields", mapping.ManagedFields).Error
 }
 
-func (engine *BelloBuddyResumeEngine) reuseJobMapping(ctx context.Context, account *model.BelloBuddyAccount, job *model.BelloBuddyJob, user *model.User, mapping *model.BelloBuddyResumeJobMap, observation *model.BelloBuddyJobCatalog) (bool, error) {
-	if !engine.Config.JobSync.Enabled {
-		return false, nil
+// 保留映射行及历史回执；只有明确确认飞书行已删除，才释放该行的旧指向和未决尝试。
+// 未知创建没有可信 record_id 时仍不可重建，网络/权限错误也不能解释为删除。
+func (engine *BelloBuddyResumeEngine) recoverDeletedJobMappings(ctx context.Context, account *model.BelloBuddyAccount, job *model.BelloBuddyJob, userID int, observation *model.BelloBuddyJobCatalog) ([]model.BelloBuddyResumeJobMap, error) {
+	mappings, err := engine.userJobMappings(account, job, userID)
+	if err != nil {
+		return nil, err
 	}
-	mappings, accountKeys, err := engine.jobIdentityMappings(account, job, user.Id)
+	mapIDs := make([]int, 0, len(mappings))
+	for _, mapping := range mappings {
+		mapIDs = append(mapIDs, mapping.ID)
+	}
+	var catalogs []model.BelloBuddyJobCatalog
+	if err := engine.DB.Where("job_map_id IN ?", mapIDs).Find(&catalogs).Error; err != nil {
+		return nil, err
+	}
+	deleted := map[string]bool{}
+	checked := map[string]bool{}
+	for i := range mappings {
+		mapping := &mappings[i]
+		var catalog *model.BelloBuddyJobCatalog
+		for n := range catalogs {
+			if catalogs[n].JobMapID == mapping.ID {
+				catalog = &catalogs[n]
+				break
+			}
+		}
+		recordID := mapping.RecordID
+		if recordID == "" && mapping.AttemptID != "" {
+			receipt, err := engine.readReceipt(mapping.AttemptID)
+			if err != nil {
+				return nil, resumeUnknown("JOB_CREATE_RESULT_UNKNOWN")
+			}
+			recordID = resumeCreatedRecordID(receipt)
+			if recordID == "" {
+				return nil, resumeUnknown("JOB_CREATE_RESULT_UNKNOWN")
+			}
+		}
+		if recordID == "" {
+			continue
+		}
+		if !checked[recordID] {
+			_, err := engine.Backend.Get(ctx, engine.Config.Target.JobTable, recordID)
+			if err != nil && resumeFailureCode(err) != "FEISHU_RECORD_MISSING" {
+				return nil, err
+			}
+			checked[recordID], deleted[recordID] = true, err != nil
+		}
+		if !deleted[recordID] {
+			continue
+		}
+		if err := engine.DB.Transaction(func(tx *gorm.DB) error {
+			identity, ok := ctx.Value(resumeLeaseContextKey{}).(resumeLeaseIdentity)
+			if !ok {
+				return resumeUnknown("ARCHIVE_LEASE_MISSING")
+			}
+			var lease model.BelloBuddyResumeLease
+			if err := tx.Where("id = ? AND owner = ? AND expires_at > ?", identity.Key, identity.Owner, time.Now().Unix()).First(&lease).Error; err != nil {
+				return resumeUnknown("ARCHIVE_LEASE_LOST")
+			}
+			attemptIDs := []string{mapping.AttemptID}
+			if err := tx.Model(mapping).Updates(map[string]any{"record_id": "", "managed_fields": "", "attempt_id": ""}).Error; err != nil {
+				return err
+			}
+			if catalog != nil {
+				attemptIDs = append(attemptIDs, catalog.AttemptID)
+				updates := map[string]any{"attempt_id": "", "attempt_fields": "", "error_code": "JOB_RECORD_DELETED"}
+				if catalog.ID != lease.BusyJobSyncID && catalog.State != "queued" && catalog.State != "processing" {
+					updates["state"] = "blocked"
+				}
+				result := tx.Model(catalog).Where("revision = ? AND observed_at = ?", catalog.Revision, catalog.ObservedAt).Updates(updates)
+				if result.Error != nil {
+					return result.Error
+				}
+				if result.RowsAffected == 0 {
+					var unchanged int64
+					if err := tx.Model(&model.BelloBuddyJobCatalog{}).Where("id = ? AND revision = ? AND observed_at = ?", catalog.ID, catalog.Revision, catalog.ObservedAt).Count(&unchanged).Error; err != nil {
+						return err
+					}
+					if unchanged != 1 {
+						return resumeUnknown("JOB_SOURCE_CHANGED")
+					}
+				}
+			}
+			return tx.Model(&model.BelloBuddyResumeAttempt{}).Where("id IN ? AND id <> ?", attemptIDs, "").Updates(map[string]any{"state": "record_deleted", "error_code": "FEISHU_RECORD_MISSING", "finished_at": time.Now().Unix()}).Error
+		}); err != nil {
+			return nil, err
+		}
+		mapping.RecordID, mapping.ManagedFields, mapping.AttemptID = "", "", ""
+		if observation != nil && catalog != nil && observation.ID == catalog.ID {
+			observation.AttemptID, observation.AttemptFields = "", ""
+		}
+	}
+	return mappings, nil
+}
+
+func (engine *BelloBuddyResumeEngine) reuseJobMapping(ctx context.Context, account *model.BelloBuddyAccount, job *model.BelloBuddyJob, user *model.User, mapping *model.BelloBuddyResumeJobMap, observation *model.BelloBuddyJobCatalog) (bool, error) {
+	mappings, err := engine.recoverDeletedJobMappings(ctx, account, job, user.Id, observation)
 	if err != nil {
 		return false, err
+	}
+	for _, current := range mappings {
+		if current.ID == mapping.ID {
+			*mapping = current
+			break
+		}
 	}
 	mapIDs := make([]int, 0, len(mappings))
 	for _, alias := range mappings {
@@ -150,43 +291,34 @@ func (engine *BelloBuddyResumeEngine) reuseJobMapping(ctx context.Context, accou
 		}
 	}
 	if mapping.RecordID != "" {
-		if newerMapping != nil && newerMapping.RecordID != mapping.RecordID {
+		record, err := engine.Backend.Get(ctx, engine.Config.Target.JobTable, mapping.RecordID)
+		if err != nil {
+			return false, err
+		}
+		if !engine.jobRecordMatchesIdentity(record, job, user) {
 			return false, resumeUnknown("JOB_IDENTITY_AMBIGUOUS")
 		}
 		return newer != nil, nil
 	}
-	known := map[string]model.BelloBuddyResumeJobMap{}
+	target := engine.Config.Target
+	var selected *FeishuArchiveRecord
 	for _, alias := range mappings {
 		if alias.RecordID == "" && alias.AttemptID != "" {
 			return false, resumeUnknown("JOB_CREATE_RESULT_UNKNOWN")
 		}
-		if alias.RecordID != "" {
-			known[alias.RecordID] = alias
+		if alias.RecordID == "" || selected != nil {
+			continue
 		}
-	}
-	if len(known) > 1 {
-		return false, resumeUnknown("JOB_IDENTITY_AMBIGUOUS")
-	}
-	target := engine.Config.Target
-	var selected *FeishuArchiveRecord
-	for id := range known {
-		record, err := engine.Backend.Get(ctx, target.JobTable, id)
+		record, err := engine.Backend.Get(ctx, target.JobTable, alias.RecordID)
 		if err != nil {
 			return false, err
 		}
-		// 数据库已证明旧槽位归属；允许旧简历路径创建的行尚未补齐职位来源字段。
-		if record.Fields[target.Fields["hr"]] != user.Username {
-			return false, resumeUnknown("JOB_IDENTITY_AMBIGUOUS")
-		}
-		if value := record.Fields[engine.Config.JobSync.Fields["job_id"]]; value != nil && value != "" && value != job.JobID {
-			return false, resumeUnknown("JOB_IDENTITY_AMBIGUOUS")
-		}
-		if value, ok := record.Fields[engine.Config.JobSync.Fields["account_id"]].(string); ok && value != "" && !accountKeys[value] && value != jobPlatformAccountIdentity(user.Id, account) {
+		if !engine.jobRecordMatchesIdentity(record, job, user) {
 			return false, resumeUnknown("JOB_IDENTITY_AMBIGUOUS")
 		}
 		selected = record
 	}
-	if selected == nil {
+	if selected == nil && engine.Config.JobSync.Enabled {
 		records, err := engine.Backend.SearchJobs(ctx, target.JobTable, user.Username, job.JobID)
 		if err != nil {
 			return false, err
@@ -195,24 +327,13 @@ func (engine *BelloBuddyResumeEngine) reuseJobMapping(ctx context.Context, accou
 			if record.Fields[target.Fields["hr"]] != user.Username || record.Fields[engine.Config.JobSync.Fields["platform"]] != "BOSS直聘" || record.Fields[engine.Config.JobSync.Fields["job_id"]] != job.JobID {
 				return false, resumeUnknown("JOB_IDENTITY_AMBIGUOUS")
 			}
-			remoteAccount, _ := record.Fields[engine.Config.JobSync.Fields["account_id"]].(string)
-			// 仅凭旧槽位字符串不能恢复 DPin 用户归属；旧行必须先由数据库映射证明。
-			matched := account.PlatformAccountID != "" && remoteAccount == jobPlatformAccountIdentity(user.Id, account)
-			if !matched {
-				parts := strings.SplitN(remoteAccount, ":", 4)
-				ownerID := 0
-				if len(parts) == 4 && parts[0] == "dpin" && parts[2] == "boss" && validJobPlatformAccountID(parts[3]) {
-					ownerID, _ = strconv.Atoi(parts[1])
-				}
-				if ownerID > 0 && (ownerID != user.Id || account.PlatformAccountID != "") {
-					continue // 明确属于另一真实招聘账号，不合并。
-				}
-				return false, resumeUnknown("JOB_IDENTITY_AMBIGUOUS")
+			if !engine.jobRecordMatchesIdentity(&record, job, user) {
+				continue
 			}
-			if selected != nil && selected.ID != record.ID {
-				return false, resumeUnknown("JOB_IDENTITY_AMBIGUOUS")
+			// 历史重复行及关联保留，新来源确定性地复用其中一条，不再追加。
+			if selected == nil || record.ID < selected.ID {
+				selected = &record
 			}
-			selected = &record
 		}
 	}
 	if selected == nil {
@@ -517,6 +638,11 @@ func (engine *BelloBuddyResumeEngine) processJobCatalog(ctx context.Context, tas
 	}
 	if source.Online == nil || source.JobID != task.PlatformJobID {
 		return resumeUnknown("JOB_SOURCE_INVALID")
+	}
+	if task.AttemptID != "" {
+		if _, err := engine.recoverDeletedJobMappings(ctx, &account, job, user.Id, task); err != nil {
+			return err
+		}
 	}
 	fields := map[string]any{target.Fields["job_name"]: source.Name, target.Fields["hr"]: user.Username}
 	remoteAccountID := jobPlatformAccountIdentity(user.Id, &account)

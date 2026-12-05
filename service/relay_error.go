@@ -32,6 +32,17 @@ func DecideRelayRetry(c *gin.Context, err *types.NewAPIError, retryTimes int) Po
 	if GetChannelConstraints(c).SuppressesRetry() {
 		return PolicyDecision{Action: "stop", Reason: "pinned_channel", Source: "channel_constraint"}
 	}
+	if c.GetBool("bello_ai_screen_failover") {
+		decision := PolicyDecision{Action: "stop", Reason: "screen_attempt_finished", Source: "bellobuddy_screen"}
+		if types.IsSkipRetryError(err) || c.Request.Context().Err() != nil || retryTimes <= 0 || common.GetContextKeyInt(c, constant.ContextKeyChannelType) != constant.ChannelTypeOpenAI {
+			return decision
+		}
+		status := err.StatusCode
+		if types.IsChannelError(err) || status == 401 || status == 402 || status == 403 || status == 404 || status == 408 || status == 429 || status >= 500 && status <= 599 {
+			return PolicyDecision{Action: "retry", Reason: "screen_primary_unavailable", Source: "bellobuddy_screen"}
+		}
+		return decision
+	}
 	if types.IsChannelError(err) {
 		return PolicyDecision{Action: "retry", Reason: "channel_error", Source: "system"}
 	}

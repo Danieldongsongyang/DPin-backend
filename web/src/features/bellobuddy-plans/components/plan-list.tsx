@@ -16,12 +16,13 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import type { ColumnDef, PaginationState } from '@tanstack/react-table'
 import { RefreshCw } from 'lucide-react'
-import type { Dispatch, SetStateAction } from 'react'
+import { useState, type Dispatch, type SetStateAction } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import {
   DataTablePage,
   DataTableToolbar,
@@ -36,7 +37,7 @@ import { toIntlLocale } from '@/i18n/languages'
 import { formatDateTimeStr, formatNumber } from '@/lib/format'
 import { getServerErrorMessage } from '@/lib/server-error-message'
 
-import { listPlans } from '../api'
+import { deletePlan, listPlans } from '../api'
 import {
   EMPTY_PLAN_FILTERS,
   type PlanFilters,
@@ -44,6 +45,7 @@ import {
   type PlanMetadata,
 } from '../types'
 import { PlanFilterInputs } from './plan-filters'
+import { PlanPublicationDialog } from './plan-publication-dialog'
 
 export type PlanBrowserState = {
   kind: PlanKind
@@ -62,6 +64,11 @@ type Props = {
 
 export function PlanList(props: Props) {
   const { t, i18n } = useTranslation()
+  const queryClient = useQueryClient()
+  const [deleting, setDeleting] = useState<PlanMetadata | null>(null)
+  const [isDeleting, setIsDeleting] = useState(false)
+  const [deleteError, setDeleteError] = useState('')
+  const [publishing, setPublishing] = useState<PlanMetadata | null>(null)
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const state = props.state
   const query = useQuery({
@@ -152,14 +159,41 @@ export function PlanList(props: Props) {
       id: 'actions',
       header: t('Actions'),
       cell: ({ row }) => (
-        <Button
-          variant='outline'
-          size='sm'
-          disabled={query.isFetching}
-          onClick={() => props.onOpen(row.original)}
-        >
-          {props.canEdit ? t('View / Edit') : t('View')}
-        </Button>
+        <div className='flex gap-2'>
+          <Button
+            variant='outline'
+            size='sm'
+            disabled={query.isFetching || isDeleting}
+            onClick={() => props.onOpen(row.original)}
+          >
+            {props.canEdit ? t('View / Edit') : t('View')}
+          </Button>
+          {props.allOwners && props.canEdit && (
+            <Button
+              variant='destructive'
+              size='sm'
+              disabled={query.isFetching || isDeleting}
+              onClick={() => {
+                setDeleteError('')
+                setDeleting(row.original)
+              }}
+            >
+              {t('Delete')}
+            </Button>
+          )}
+          {props.allOwners &&
+            props.canEdit &&
+            row.original.visibility === 'private' && (
+              <Button
+                variant='outline'
+                size='sm'
+                disabled={query.isFetching || isDeleting || publishing !== null}
+                onClick={() => setPublishing(row.original)}
+              >
+                {t('Make public')}
+              </Button>
+            )}
+        </div>
       ),
     },
   ]
@@ -205,6 +239,63 @@ export function PlanList(props: Props) {
   )
   return (
     <div className='flex h-full min-h-0 flex-col gap-3'>
+      {publishing && (
+        <PlanPublicationDialog
+          key={publishing.id}
+          identity={props.identity}
+          plan={publishing}
+          onClose={() => {
+            setPublishing(null)
+            void queryClient.invalidateQueries({
+              queryKey: ['bellobuddy-admin-plans'],
+            })
+          }}
+          onPublished={() => {
+            setPublishing(null)
+            void queryClient.invalidateQueries({
+              queryKey: ['bellobuddy-admin-plans'],
+            })
+          }}
+        />
+      )}
+      <ConfirmDialog
+        open={deleting !== null}
+        onOpenChange={(open) => {
+          if (!open && !isDeleting) setDeleting(null)
+        }}
+        title={t('Delete plan')}
+        desc={t(
+          'Delete plan {{name}}? Plans referenced by jobs or communication plans must be unbound first. History is retained.',
+          { name: deleting?.name }
+        )}
+        confirmText={isDeleting ? t('Deleting...') : t('Delete')}
+        destructive
+        isLoading={isDeleting}
+        handleConfirm={async () => {
+          if (!deleting || isDeleting || !props.allOwners || !props.canEdit) {
+            return
+          }
+          setIsDeleting(true)
+          setDeleteError('')
+          try {
+            await deletePlan(deleting)
+            setDeleting(null)
+            await queryClient.invalidateQueries({
+              queryKey: ['bellobuddy-admin-plans'],
+            })
+          } catch (error) {
+            setDeleteError(getServerErrorMessage(error))
+          } finally {
+            setIsDeleting(false)
+          }
+        }}
+      >
+        {deleteError && (
+          <p role='alert' className='text-destructive break-words'>
+            {deleteError}
+          </p>
+        )}
+      </ConfirmDialog>
       <Tabs
         value={state.kind}
         onValueChange={(value) => {

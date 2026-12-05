@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/QuantumNous/new-api/common"
 	"gorm.io/gorm"
@@ -13,18 +14,37 @@ import (
 
 // 正文保持原始 JSON，权限与内容版本由独立字段管理。
 type BelloBuddyPlan struct {
-	ID            int    `json:"id" gorm:"primaryKey"`
-	Kind          string `json:"kind" gorm:"type:varchar(32);not null;index"`
-	Name          string `json:"name" gorm:"type:varchar(128);not null"`
-	Visibility    string `json:"visibility" gorm:"type:varchar(16);not null;index"`
-	OwnerID       int    `json:"owner_id" gorm:"not null;index"`
-	Enabled       bool   `json:"enabled" gorm:"not null"`
-	Content       string `json:"-" gorm:"type:text;not null"`
-	SchemaVersion int    `json:"schema_version" gorm:"not null"`
-	Version       int64  `json:"version" gorm:"not null"`
-	FilterPlanID  int    `json:"filter_plan_id,omitempty"`
-	CreatedAt     int64  `json:"created_at"`
-	UpdatedAt     int64  `json:"updated_at"`
+	ID            int            `json:"id" gorm:"primaryKey"`
+	Kind          string         `json:"kind" gorm:"type:varchar(32);not null;index"`
+	Name          string         `json:"name" gorm:"type:varchar(128);not null"`
+	Visibility    string         `json:"visibility" gorm:"type:varchar(16);not null;index"`
+	OwnerID       int            `json:"owner_id" gorm:"not null;index"`
+	Enabled       bool           `json:"enabled" gorm:"not null"`
+	Content       string         `json:"-" gorm:"type:text;not null"`
+	SchemaVersion int            `json:"schema_version" gorm:"not null"`
+	Version       int64          `json:"version" gorm:"not null"`
+	FilterPlanID  int            `json:"filter_plan_id,omitempty"`
+	CreatedAt     int64          `json:"created_at"`
+	UpdatedAt     int64          `json:"updated_at"`
+	DeletedAt     gorm.DeletedAt `json:"-" gorm:"index"`
+}
+
+// All writers that introduce a plan reference share these locks with deletion.
+// Sort once for batch job edits so two transactions cannot lock in reverse order.
+func LockBelloBuddyPlans(tx *gorm.DB, ids ...int) error {
+	ids = slices.Clone(ids)
+	slices.Sort(ids)
+	ids = slices.Compact(ids)
+	for _, id := range ids {
+		if id <= 0 {
+			continue
+		}
+		var plans []BelloBuddyPlan
+		if err := lockForUpdate(tx).Select("id").Where("id = ?", id).Find(&plans).Error; err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // 首次导入来源与当前方案分开保存，重复导入不覆盖管理员之后的编辑。

@@ -10,7 +10,6 @@ import (
 	"errors"
 	"net/http"
 	"os"
-	"slices"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -19,7 +18,7 @@ import (
 	"gorm.io/gorm"
 )
 
-const BelloBuddyScreenModel = "jev-latest"
+const BelloBuddyScreenModel = "gpt-6-luna"
 
 type BelloBuddyAIInput struct {
 	SnapshotRef          string            `json:"snapshot_ref,omitempty"`
@@ -249,30 +248,6 @@ func BelloBuddyMaxKBScope(scope BelloBuddyConversationScope) (string, error) {
 	id[6] = (id[6] & 0x0f) | 0x50
 	id[8] = (id[8] & 0x3f) | 0x80
 	return id.String(), nil
-}
-
-func BuildBelloBuddyScreenRequest(raw common.RawMessage) ([]byte, error) {
-	var fields map[string]common.RawMessage
-	if common.Unmarshal(raw, &fields) != nil || fields == nil {
-		return nil, belloInvalid("JEV 请求必须是结构化 JSON 对象")
-	}
-	for name := range fields {
-		if !slices.Contains([]string{"model", "state", "questions", "answers"}, name) {
-			return nil, belloInvalid("JEV 请求包含不支持的字段")
-		}
-	}
-	if value, ok := fields["model"]; ok {
-		var name string
-		if common.Unmarshal(value, &name) != nil || name != BelloBuddyScreenModel {
-			return nil, belloInvalid("筛选模型由服务端指定")
-		}
-	}
-	name, err := common.Marshal(BelloBuddyScreenModel)
-	if err != nil {
-		return nil, err
-	}
-	fields["model"] = name
-	return common.Marshal(fields)
 }
 
 type belloBuddyConversationReference struct {

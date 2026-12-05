@@ -400,6 +400,12 @@ func GetUser(c *gin.Context) {
 		return
 	}
 	user.AdminPermissions = authz.Capabilities(user.Id, user.Role)
+	policy, err := service.GetBelloBuddyResumePolicy(model.DB, user.Id)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	user.ResumeUploadEnabled = &policy.ResumeUploadEnabled
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
@@ -694,9 +700,16 @@ func UpdateUser(c *gin.Context) {
 		auditParams["admin_permissions_updated"] = updatedUser.AdminPermissions != nil
 	}
 	authzTouched := false
+	resumeUploadEnabled := updatedUser.ResumeUploadEnabled
 	if err := model.DB.Transaction(func(tx *gorm.DB) error {
 		if err := updatedUser.EditWithTx(tx, updatePassword); err != nil {
 			return err
+		}
+		if resumeUploadEnabled != nil {
+			if err := service.SaveBelloBuddyResumePolicy(tx, updatedUser.Id, *resumeUploadEnabled); err != nil {
+				return err
+			}
+			auditParams["resume_upload_enabled"] = *resumeUploadEnabled
 		}
 		touched, err := updateAdminPermissionsForUserInTx(c, tx, updatedUser.Id, originUser.Role, updatedUser.AdminPermissions)
 		authzTouched = touched

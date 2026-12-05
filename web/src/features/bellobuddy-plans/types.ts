@@ -38,6 +38,13 @@ export type PlanDetail = PlanMetadata & {
   content_json: string
 }
 
+export type PlanPublication = {
+  plan: PlanMetadata
+  linked_filter: PlanMetadata | null
+  requires_filter_publication: boolean
+  source_plan_id?: number
+}
+
 export type PlanPage = {
   items: PlanMetadata[]
   total: number

@@ -12,7 +12,17 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+func GetBelloBuddyResumePolicy(c *gin.Context) {
+	policy, err := service.GetBelloBuddyResumePolicy(model.DB, c.GetInt("id"))
+	belloReply(c, policy, err)
+}
+
 func ReceiveBelloBuddyResume(c *gin.Context) {
+	// 在解析 multipart 前拒绝，关闭时不接收或暂存 PDF。
+	if err := service.RequireBelloBuddyResumeUpload(model.DB, c.GetInt("id")); err != nil {
+		belloReply(c, nil, err)
+		return
+	}
 	engine, err := service.CurrentBelloBuddyResumeEngine()
 	if err != nil {
 		belloReply(c, nil, err)

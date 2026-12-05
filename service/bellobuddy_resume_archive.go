@@ -113,6 +113,9 @@ func (engine *BelloBuddyResumeEngine) ownership(userID int, accountKey, jobID st
 }
 
 func (engine *BelloBuddyResumeEngine) Accept(ctx context.Context, userID int, accountKey, jobID, filename string, input BelloBuddyResumeInput, reader io.Reader) (*model.BelloBuddyResumeArchive, error) {
+	if err := RequireBelloBuddyResumeUpload(engine.DB, userID); err != nil {
+		return nil, err
+	}
 	account, job, _, err := engine.ownership(userID, accountKey, jobID)
 	if err != nil {
 		return nil, err
@@ -362,10 +365,22 @@ func (engine *BelloBuddyResumeEngine) RunOnce(ctx context.Context) error {
 	if lease.BusyArchiveID != 0 {
 		query = query.Where("id = ?", lease.BusyArchiveID)
 	}
-	if err := query.Order("id").First(&archive).Error; errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil
-	} else if err != nil {
+	var candidates []model.BelloBuddyResumeArchive
+	if err := query.Order("id").Find(&candidates).Error; err != nil {
 		return err
+	}
+	for _, candidate := range candidates {
+		if err := engine.requireUpload(&candidate); err != nil {
+			if errors.Is(err, ErrBelloBuddyResumeUploadDisabled) {
+				continue
+			}
+			return err
+		}
+		archive = candidate
+		break
+	}
+	if archive.ID == 0 {
+		return nil
 	}
 	if lease.BusyArchiveID != archive.ID {
 		result := engine.DB.Model(lease).Where("id = ? AND owner = ?", lease.ID, lease.Owner).Update("busy_archive_id", archive.ID)
@@ -388,6 +403,14 @@ func (engine *BelloBuddyResumeEngine) RunOnce(ctx context.Context) error {
 			return err
 		}
 		code := resumeFailureCode(err)
+		if errors.Is(err, ErrBelloBuddyResumeUploadDisabled) {
+			var pending int64
+			if err := engine.DB.Model(&model.BelloBuddyResumeAttempt{}).Where("archive_id = ? AND state IN ?", archive.ID, []string{"started", "unknown"}).Count(&pending).Error; err != nil {
+				return err
+			}
+			keepBusy = pending > 0
+			return engine.DB.Model(&archive).Updates(map[string]any{"state": "queued", "error_code": "", "updated_at": time.Now().Unix()}).Error
+		}
 		missingScopes := ""
 		var failure *FeishuArchiveFailure
 		if errors.As(err, &failure) && len(failure.Scopes) > 0 {

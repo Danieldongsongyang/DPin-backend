@@ -30,9 +30,108 @@ import type {
   PlanListInput,
   PlanMetadata,
   PlanPage,
+  PlanPublication,
 } from './types'
 
 type Response<T> = { success: boolean; data: T }
+
+export async function getPlanPublication(
+  plan: PlanMetadata,
+  signal?: AbortSignal
+): Promise<PlanPublication> {
+  const response = await api.get<Response<PlanPublication>>(
+    `/api/bellobuddy/admin/plans/${plan.id}/publication`,
+    { signal }
+  )
+  const preview = requireServerSuccess(response.data).data
+  if (
+    preview.plan.id !== plan.id ||
+    preview.plan.version !== plan.version ||
+    preview.plan.visibility !== 'private'
+  ) {
+    throw new Error(t('Plan changed. Refresh the list before publishing.'))
+  }
+  return preview
+}
+
+export async function publishPlan(
+  preview: PlanPublication,
+  publishFilter: boolean,
+  signal?: AbortSignal
+): Promise<void> {
+  const response = await api.post<Response<PlanPublication>>(
+    `/api/bellobuddy/admin/plans/${preview.plan.id}/publish`,
+    {
+      expected_version: preview.plan.version,
+      expected_filter_version: preview.linked_filter?.version ?? 0,
+      publish_filter: publishFilter,
+    },
+    { signal, skipAuthRefresh: true, skipErrorHandler: true }
+  )
+  const result = requireServerSuccess(response.data).data
+  const unconfirmed = () =>
+    new Error(
+      t(
+        'Public state could not be confirmed. Refresh the list before trying again.'
+      )
+    )
+  if (
+    result.source_plan_id !== preview.plan.id ||
+    !positivePlanID(result.plan.id) ||
+    result.plan.id === preview.plan.id ||
+    result.plan.kind !== preview.plan.kind ||
+    result.plan.visibility !== 'public' ||
+    result.plan.owner_id !== 0 ||
+    !positivePlanID(result.plan.version)
+  ) {
+    throw unconfirmed()
+  }
+  const readback = await getPlan(result.plan.id, preview.plan.kind, signal)
+  if (
+    readback.visibility !== 'public' ||
+    readback.owner_id !== 0 ||
+    readback.version < result.plan.version
+  ) {
+    throw unconfirmed()
+  }
+  if (preview.requires_filter_publication && preview.linked_filter) {
+    if (
+      !result.linked_filter ||
+      result.linked_filter.id === preview.linked_filter.id ||
+      result.plan.filter_plan_id !== result.linked_filter.id
+    ) {
+      throw unconfirmed()
+    }
+    const filter = await getPlan(result.linked_filter.id, 'filter', signal)
+    if (
+      filter.visibility !== 'public' ||
+      filter.owner_id !== 0 ||
+      filter.version < result.linked_filter.version
+    ) {
+      throw unconfirmed()
+    }
+  }
+}
+
+export async function deletePlan(plan: PlanMetadata): Promise<void> {
+  if (!positivePlanID(plan.id) || !positivePlanID(plan.version)) {
+    throw invalidEditorRequest()
+  }
+  const response = await api.delete<Response<{ id: number; deleted: boolean }>>(
+    `/api/bellobuddy/admin/plans/${plan.id}`,
+    {
+      data: { expected_version: plan.version },
+      skipAuthRefresh: true,
+      skipErrorHandler: true,
+    }
+  )
+  const result = requireServerSuccess(response.data).data
+  if (result.id !== plan.id || result.deleted !== true) {
+    throw new Error(
+      t('Delete result is unconfirmed. Refresh the list before trying again.')
+    )
+  }
+}
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)

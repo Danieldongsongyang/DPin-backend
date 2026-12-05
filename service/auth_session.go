@@ -232,6 +232,14 @@ func advanceCurrentSessionToVersion(identity AuthIdentity, nextUserAuthVersion i
 }
 
 func RefreshLoginSession(rawRefreshToken, expectedSID, ip, userAgent string) (*AuthBundle, *model.User, error) {
+	return refreshLoginSession(rawRefreshToken, expectedSID, ip, userAgent, false)
+}
+
+func RefreshDPinDesktopSession(rawRefreshToken, expectedSID, ip, userAgent string) (*AuthBundle, *model.User, error) {
+	return refreshLoginSession(rawRefreshToken, expectedSID, ip, userAgent, true)
+}
+
+func refreshLoginSession(rawRefreshToken, expectedSID, ip, userAgent string, desktop bool) (*AuthBundle, *model.User, error) {
 	sid, secret, ok := splitRefreshToken(rawRefreshToken)
 	if !ok {
 		return nil, nil, ErrRefreshTokenInvalid
@@ -267,7 +275,7 @@ func RefreshLoginSession(rawRefreshToken, expectedSID, ip, userAgent string) (*A
 	if err != nil {
 		if errors.Is(err, model.ErrUserSessionRefreshRace) && rotated != nil &&
 			hashRefreshSecret(nextSecret) == rotated.RefreshHash {
-			bundle, issueErr := issueAuthBundle(rotated, sid+"."+nextSecret, true)
+			bundle, issueErr := issueSessionAuthBundle(rotated, sid+"."+nextSecret, true, desktop)
 			if issueErr != nil {
 				return nil, nil, issueErr
 			}
@@ -286,7 +294,7 @@ func RefreshLoginSession(rawRefreshToken, expectedSID, ip, userAgent string) (*A
 	}
 	rotated.IP = truncateAuthMetadata(ip, 64)
 	rotated.UserAgent = truncateAuthMetadata(userAgent, 512)
-	bundle, err := issueAuthBundle(rotated, sid+"."+nextSecret, true)
+	bundle, err := issueSessionAuthBundle(rotated, sid+"."+nextSecret, true, desktop)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -401,13 +409,22 @@ func clearSessionHintCookie(c *gin.Context) {
 }
 
 func issueAuthBundle(session *model.UserSession, rawRefreshToken string, current bool) (*AuthBundle, error) {
+	return issueSessionAuthBundle(session, rawRefreshToken, current, false)
+}
+
+func issueSessionAuthBundle(session *model.UserSession, rawRefreshToken string, current, desktop bool) (*AuthBundle, error) {
 	identity := AuthIdentity{
 		UserID:          session.UserID,
 		SessionID:       session.SID,
 		UserAuthVersion: session.UserAuthVersion,
 		SessionVersion:  session.Version,
 	}
-	accessToken, accessExpiresAt, err := IssueAccessToken(identity)
+	now := time.Now()
+	use, expiresAt := accessTokenUse, now.Add(AccessTokenTTL)
+	if desktop {
+		use, expiresAt = dpinDesktopTokenUse, time.Unix(session.ExpiresAt, 0)
+	}
+	accessToken, accessExpiresAt, err := issueAccessToken(identity, use, now, expiresAt)
 	if err != nil {
 		return nil, err
 	}

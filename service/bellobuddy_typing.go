@@ -592,18 +592,19 @@ func (e *BelloBuddyTypingEngine) syncState(ctx context.Context, state *BelloBudd
 	if err := e.Resume.DB.Where("map_key = ?", resumeJobMapKey(target, state.UserID, account.ID, job.ID)).First(&mapping).Error; err != nil || mapping.RecordID == "" {
 		return "", errors.New("typing job catalog mapping is not ready")
 	}
+	identity, err := e.Resume.talentIdentity(account, job, user, &mapping, state.CandidateID, state.ScopeKey)
+	if err != nil {
+		return "", err
+	}
 	recordID := state.RecordID
-	if recordID == "" {
-		records, err := e.Resume.Backend.Search(ctx, target.TalentTable, target.Fields["archive_key"], state.ScopeKey)
-		if err != nil {
-			return "", err
-		}
-		if len(records) > 1 {
-			return "", errors.New("typing talent identity conflict")
-		}
-		if len(records) == 1 {
-			recordID = records[0].ID
-		}
+	selected, err := e.Resume.findTalent(ctx, identity, recordID)
+	if err != nil {
+		return "", err
+	}
+	archiveKey := state.ScopeKey
+	if selected != nil {
+		recordID = selected.ID
+		archiveKey, _ = selected.Fields[target.Fields["archive_key"]].(string)
 	}
 	latest := latestTypingResult(state)
 	if latest == nil {
@@ -633,14 +634,6 @@ func (e *BelloBuddyTypingEngine) syncState(ctx context.Context, state *BelloBudd
 		if state.Education != "" && e.Config.Fields["education"] != "" {
 			values[e.Config.Fields["education"]] = state.Education
 		}
-	} else {
-		record, err := e.Resume.Backend.Get(ctx, target.TalentTable, recordID)
-		if err != nil {
-			return "", err
-		}
-		if record.Fields[target.Fields["archive_key"]] != state.ScopeKey || record.Fields[target.Fields["candidate_id"]] != state.CandidateID {
-			return "", errors.New("typing talent ownership conflict")
-		}
 	}
 	for field := range values {
 		if field == "" {
@@ -665,7 +658,7 @@ func (e *BelloBuddyTypingEngine) syncState(ctx context.Context, state *BelloBudd
 	if projected, ok := e.Resume.Backend.(interface {
 		GetFields(context.Context, string, string, []string) (*FeishuArchiveRecord, error)
 	}); ok {
-		ids := []string{target.Fields["archive_key"], target.Fields["candidate_id"]}
+		ids := []string{target.Fields["archive_key"], target.Fields["candidate_id"], target.Fields["owner"], target.Fields["account_id"], target.Fields["platform"], target.Fields["job_link"]}
 		for key, id := range e.Config.Fields {
 			if key != "education" {
 				ids = append(ids, id)
@@ -675,7 +668,7 @@ func (e *BelloBuddyTypingEngine) syncState(ctx context.Context, state *BelloBudd
 	} else {
 		verified, err = e.Resume.Backend.Get(ctx, target.TalentTable, recordID)
 	}
-	if err != nil || verified == nil || verified.Fields[target.Fields["archive_key"]] != state.ScopeKey || verified.Fields[target.Fields["candidate_id"]] != state.CandidateID {
+	if err != nil || !identity.matches(verified, target) || verified.Fields[target.Fields["archive_key"]] != archiveKey {
 		return "", errors.New("typing write awaits identity verification")
 	}
 	for _, key := range []string{"status", "speed", "accuracy", "duration", "count", "attempt_id", "article", "errors", "typed", "correct"} {

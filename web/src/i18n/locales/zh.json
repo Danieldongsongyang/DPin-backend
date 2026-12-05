@@ -1,8 +1,13 @@
 {
+  "Allow resume uploads to DPin": "允许上传简历到 DPin",
+  "Disabled by default. When disabled, attachments are accepted on the recruitment platform without downloading PDFs or uploading to DPin and Feishu.": "默认关闭。关闭时仅在招聘平台接收附件，不下载 PDF，也不上传 DPin 和飞书。",
   "translation": {
     "360": "360",
     "1000": "1000",
     "10000": "10000",
+    "Delete plan": "删除方案",
+    "Delete plan {{name}}? Plans referenced by jobs or communication plans must be unbound first. History is retained.": "确认删除方案“{{name}}”？若仍被岗位或沟通方案引用，请先解除关联。历史记录会保留。",
+    "Delete result is unconfirmed. Refresh the list before trying again.": "删除结果尚未确认，请刷新列表核对后再操作。",
     "_copy": "_复制",
     "，": "，",
     ", and": "，和",
@@ -2680,7 +2685,7 @@
     "footer.columns.related.links.oneApi": "One API",
     "footer.columns.related.title": "相关项目",
     "footer.defaultCopyright": "版权所有。",
-    "footer.new\u0061pi.projectAttributionSuffix": "版权所有，由项目贡献者设计与开发。",
+    "footer.newapi.projectAttributionSuffix": "版权所有，由项目贡献者设计与开发。",
     "For advanced custom channels this applies only to /v1/responses routes without protocol conversion.": "高级自定义渠道仅对 /v1/responses 且不做协议转换的路由生效。",
     "For channels added after May 10, 2025, no need to remove \".\" from model names during deployment": "对于 2025 年 5 月 10 日之后添加的渠道，在部署时无需从模型名称中移除 \".\"",
     "For private deployments, format: https://fastgpt.run/api/openapi": "对于私有部署，格式为：https://fastgpt.run/api/openapi",
@@ -7002,6 +7007,15 @@
     "Acceptance evidence must be a JSON file no larger than 128 KiB.": "验收凭证必须为不超过 128 KiB 的 JSON 文件。",
     "Recover interrupted validation": "恢复中断的校验",
     "Recovery is available only when validation has been in progress for at least 10 minutes. The server enforces this limit.": "仅校验开始满 10 分钟后才允许恢复，此限制由服务端强制执行。",
-    "Return this version to draft so its files can be validated again. The server permits recovery only after validation has been in progress for at least 10 minutes.": "将此版本恢复为草稿，以便重新校验文件。服务端仅在校验开始满 10 分钟后允许恢复。"
+    "Return this version to draft so its files can be validated again. The server permits recovery only after validation has been in progress for at least 10 minutes.": "将此版本恢复为草稿，以便重新校验文件。服务端仅在校验开始满 10 分钟后允许恢复。",
+    "Make public": "设为公有",
+    "Make plan public": "将方案设为公有",
+    "Publishing...": "正在公开…",
+    "Linked screening plan: {{name}}": "关联筛选方案：{{name}}",
+    "Disabled plans remain disabled after becoming public.": "已停用的方案公开后仍保持停用。",
+    "Plan changed. Refresh the list before publishing.": "方案已更新，请刷新列表后再公开。",
+    "Public state could not be confirmed. Refresh the list before trying again.": "公开结果尚未确认，请刷新列表核对后再操作。",
+    "Publish a public copy of {{name}}? The original private plan and its job bindings stay unchanged. Enabled public copies can be selected by all users and are maintained by administrators.": "确认为“{{name}}”发布公有副本？原私有方案及其职位绑定保持不变。公有且启用的副本可供所有用户选择，并由管理员维护。",
+    "Also publish a public copy of the linked private screening plan": "同时发布关联私有筛选方案的公有副本"
   }
 }

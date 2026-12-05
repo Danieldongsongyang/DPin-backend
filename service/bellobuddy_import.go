@@ -115,6 +115,9 @@ func ImportBelloBuddyPlans(input BelloBuddyPlanImportInput) ([]BelloBuddyPlanImp
 						return err
 					}
 					var filter model.BelloBuddyPlan
+					if err := model.LockBelloBuddyPlans(tx, filterSource.PlanID); err != nil {
+						return err
+					}
 					if err := tx.Where("id = ? AND kind = ? AND visibility = ? AND enabled = ?", filterSource.PlanID, "filter", "public", true).First(&filter).Error; err != nil {
 						return err
 					}

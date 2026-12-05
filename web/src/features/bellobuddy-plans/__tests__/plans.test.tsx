@@ -137,6 +137,231 @@ function listResponse(items = [plan], total = items.length) {
     data: { success: true, data: { items, total, page: 1, page_size: 50 } },
   }
 }
+
+test('super administrator confirms deletion with the displayed version and refreshes the list', async () => {
+  const user = userEvent.setup()
+  let items = [plan]
+  vi.spyOn(api, 'get').mockImplementation(async () => listResponse(items))
+  const remove = vi.spyOn(api, 'delete').mockImplementation(async () => {
+    items = []
+    return { data: { success: true, data: { id: plan.id, deleted: true } } }
+  })
+  renderPlans()
+  await user.click(await screen.findByRole('button', { name: 'Delete' }))
+  expect(remove).not.toHaveBeenCalled()
+  const dialog = await screen.findByRole('alertdialog')
+  expect(within(dialog).getByText(/Sales/)).toBeInTheDocument()
+  await user.click(within(dialog).getByRole('button', { name: 'Delete' }))
+  await waitFor(() =>
+    expect(remove).toHaveBeenCalledWith(
+      `/api/bellobuddy/admin/plans/${plan.id}`,
+      expect.objectContaining({
+        data: { expected_version: plan.version },
+        skipAuthRefresh: true,
+      })
+    )
+  )
+  await waitFor(() =>
+    expect(screen.queryByText('Sales')).not.toBeInTheDocument()
+  )
+})
+
+test('ordinary administrators can view plans but have no backend deletion button', async () => {
+  useAuthStore.getState().auth.setUser({
+    id: 3,
+    username: 'admin',
+    role: 10,
+    permissions: {
+      admin_permissions: { bellobuddy_plan: { read: true, write: true } },
+    },
+  })
+  vi.spyOn(api, 'get').mockResolvedValue(listResponse())
+  renderPlans()
+  await screen.findByText('Sales')
+  expect(
+    screen.queryByRole('button', { name: 'Delete' })
+  ).not.toBeInTheDocument()
+  expect(
+    screen.queryByRole('button', { name: 'Make public' })
+  ).not.toBeInTheDocument()
+})
+
+test('publishing a communication plan requires explicit confirmation of its private screening plan and refreshes public state', async () => {
+  const user = userEvent.setup()
+  let items = [plan]
+  const filter = {
+    ...plan,
+    id: 31,
+    kind: 'filter' as const,
+    name: 'Sales screening',
+    filter_plan_id: undefined,
+    version: 2,
+  }
+  const preview = {
+    plan,
+    linked_filter: filter,
+    requires_filter_publication: true,
+  }
+  vi.spyOn(api, 'get').mockImplementation(async (url) => {
+    if (String(url).endsWith('/publication')) {
+      return { data: { success: true, data: preview } }
+    }
+    if (String(url).endsWith('/121')) {
+      return {
+        data: {
+          success: true,
+          data: { ...items[1], content_json: raw, content: JSON.parse(raw) },
+        },
+      }
+    }
+    if (String(url).endsWith('/131')) {
+      return {
+        data: {
+          success: true,
+          data: {
+            ...filter,
+            id: 131,
+            visibility: 'public',
+            owner_id: 0,
+            version: 1,
+            content_json: '{}',
+            content: {},
+          },
+        },
+      }
+    }
+    return listResponse(items)
+  })
+  const post = vi.spyOn(api, 'post').mockImplementation(async () => {
+    items = [
+      plan,
+      {
+        ...plan,
+        id: 121,
+        name: 'Sales public copy',
+        visibility: 'public',
+        owner_id: 0,
+        version: 1,
+        filter_plan_id: 131,
+      },
+    ]
+    return {
+      data: {
+        success: true,
+        data: {
+          ...preview,
+          plan: items[1],
+          source_plan_id: plan.id,
+          linked_filter: {
+            ...filter,
+            id: 131,
+            visibility: 'public',
+            owner_id: 0,
+            version: 1,
+          },
+        },
+      },
+    }
+  })
+  renderPlans()
+  await user.click(await screen.findByRole('button', { name: 'Make public' }))
+  const dialog = await screen.findByRole('alertdialog')
+  const checkbox = await within(dialog).findByRole('checkbox')
+  expect(checkbox).not.toBeChecked()
+  expect(within(dialog).getByText(/Sales screening/)).toBeInTheDocument()
+  const confirm = within(dialog).getByRole('button', { name: 'Make public' })
+  expect(confirm).toBeDisabled()
+  expect(post).not.toHaveBeenCalled()
+  await user.click(checkbox)
+  await user.click(confirm)
+  await waitFor(() =>
+    expect(post).toHaveBeenCalledWith(
+      '/api/bellobuddy/admin/plans/21/publish',
+      {
+        expected_version: 4,
+        expected_filter_version: 2,
+        publish_filter: true,
+      },
+      expect.objectContaining({ skipAuthRefresh: true })
+    )
+  )
+  await waitFor(() =>
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
+  )
+  expect(screen.getByText('Public')).toBeInTheDocument()
+  expect(screen.getByText('Private')).toBeInTheDocument()
+  expect(screen.getByText('Sales')).toBeInTheDocument()
+  expect(screen.getByText('Sales public copy')).toBeInTheDocument()
+  expect(screen.getAllByRole('button', { name: 'Make public' })).toHaveLength(1)
+})
+
+test('publication refusal keeps the private plan visible and displays the server conflict', async () => {
+  const user = userEvent.setup()
+  const standalone = {
+    ...plan,
+    kind: 'filter' as const,
+    filter_plan_id: undefined,
+  }
+  vi.spyOn(api, 'get').mockImplementation(async (url) =>
+    String(url).endsWith('/publication')
+      ? {
+          data: {
+            success: true,
+            data: {
+              plan: standalone,
+              linked_filter: null,
+              requires_filter_publication: false,
+            },
+          },
+        }
+      : listResponse([standalone])
+  )
+  const post = vi.spyOn(api, 'post').mockResolvedValue({
+    data: {
+      success: false,
+      code: 'VERSION_CONFLICT',
+      message: 'Plan changed. Refresh the list.',
+    },
+  })
+  renderPlans()
+  await user.click(await screen.findByRole('button', { name: 'Make public' }))
+  const dialog = await screen.findByRole('alertdialog')
+  const confirm = within(dialog).getByRole('button', { name: 'Make public' })
+  await waitFor(() => expect(confirm).toBeEnabled())
+  expect(within(dialog).queryByRole('checkbox')).not.toBeInTheDocument()
+  await user.click(confirm)
+  expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+    'Plan changed. Refresh the list.'
+  )
+  expect(post).toHaveBeenCalledTimes(1)
+  expect(confirm).toBeDisabled()
+  expect(screen.getByText('Private')).toBeInTheDocument()
+  await user.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+  expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
+})
+
+test('a plan reference refusal keeps the plan visible and explains where it is used', async () => {
+  const user = userEvent.setup()
+  vi.spyOn(api, 'get').mockResolvedValue(listResponse())
+  vi.spyOn(api, 'delete').mockResolvedValue({
+    data: {
+      success: false,
+      code: 'PLAN_IN_USE',
+      message: 'Used by job Tianmao #17',
+    },
+  })
+  renderPlans()
+  await user.click(await screen.findByRole('button', { name: 'Delete' }))
+  await user.click(
+    within(await screen.findByRole('alertdialog')).getByRole('button', {
+      name: 'Delete',
+    })
+  )
+  expect(await screen.findByRole('alert')).toHaveTextContent(
+    'Used by job Tianmao #17'
+  )
+  expect(screen.getByText('Sales')).toBeInTheDocument()
+})
 function getFrame(): HTMLIFrameElement {
   return screen.getByTitle('Communication plan editor') as HTMLIFrameElement
 }

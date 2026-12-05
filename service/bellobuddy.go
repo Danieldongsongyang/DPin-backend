@@ -12,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/google/uuid"
+	"github.com/tidwall/sjson"
 	"gorm.io/gorm"
 )
 
@@ -102,6 +103,7 @@ type BelloBuddyRuntimeConfig struct {
 	FetchedAt     int64                   `json:"fetched_at"`
 	Jobs          []BelloBuddyRuntimeJob  `json:"jobs"`
 	Plans         []BelloBuddyPlanDetail  `json:"plans"`
+	UserPolicy    *BelloBuddyResumePolicy `json:"user_policy"`
 	// 按服务端 ID 记录旧正文 ID，复制方案保留旧 ID 时也不会合并或串用。
 	PlanAliases map[int]string `json:"plan_aliases"`
 }
@@ -348,13 +350,13 @@ func CopyBelloBuddyPlan(userID, planID int, expectedVersion int64) (*BelloBuddyP
 				return err
 			}
 			var err error
-			filter, err = privateBelloBuddyPlanCopy(tx, userID, &original, nil)
+			filter, err = copyBelloBuddyPlan(tx, userID, "private", &original, nil)
 			if err != nil {
 				return err
 			}
 		}
 		var err error
-		copied, err = privateBelloBuddyPlanCopy(tx, userID, &source, filter)
+		copied, err = copyBelloBuddyPlan(tx, userID, "private", &source, filter)
 		return err
 	})
 	if err != nil {
@@ -432,18 +434,23 @@ func publishBelloBuddyPlan(tx *gorm.DB, plan *model.BelloBuddyPlan) error {
 	return nil
 }
 
-func privateBelloBuddyPlanCopy(tx *gorm.DB, userID int, source, filter *model.BelloBuddyPlan) (*model.BelloBuddyPlan, error) {
+func copyBelloBuddyPlan(tx *gorm.DB, userID int, visibility string, source, filter *model.BelloBuddyPlan) (*model.BelloBuddyPlan, error) {
 	var fields map[string]common.RawMessage
 	if err := common.UnmarshalJsonStr(source.Content, &fields); err != nil || fields == nil {
 		return nil, belloInvalid("原方案正文无效，无法复制")
 	}
 	prefix := []rune(strings.TrimSpace(source.Name))
-	name := string(prefix[:min(124, len(prefix))]) + "（副本）"
+	suffix := "（副本）"
+	if visibility == "public" {
+		suffix = "（公有副本）"
+		userID = 0
+	}
+	name := string(prefix[:min(128-len([]rune(suffix)), len(prefix))]) + suffix
 	nameKey := "name"
 	if source.Kind == "communication" {
 		nameKey = "scheme_name"
 	}
-	for key, value := range map[string]any{"id": uuid.NewString(), nameKey: name, "visibility": "private", "builtin": false, "version": 1} {
+	for key, value := range map[string]any{"id": uuid.NewString(), nameKey: name, "visibility": visibility, "builtin": false, "version": 1} {
 		encoded, err := common.Marshal(value)
 		if err != nil {
 			return nil, err
@@ -473,7 +480,7 @@ func privateBelloBuddyPlanCopy(tx *gorm.DB, userID int, source, filter *model.Be
 		return nil, err
 	}
 	now := common.GetTimestamp()
-	copy := &model.BelloBuddyPlan{Kind: source.Kind, Name: name, Visibility: "private", OwnerID: userID, Enabled: source.Enabled, Content: string(content), SchemaVersion: source.SchemaVersion, Version: 1, FilterPlanID: filterID, CreatedAt: now, UpdatedAt: now}
+	copy := &model.BelloBuddyPlan{Kind: source.Kind, Name: name, Visibility: visibility, OwnerID: userID, Enabled: source.Enabled, Content: string(content), SchemaVersion: source.SchemaVersion, Version: 1, FilterPlanID: filterID, CreatedAt: now, UpdatedAt: now}
 	return copy, tx.Create(copy).Error
 }
 
@@ -483,6 +490,9 @@ func saveBelloBuddyPlan(userID, planID int, administrator, all bool, input Bello
 	}
 	var plan model.BelloBuddyPlan
 	err := model.DB.Transaction(func(tx *gorm.DB) error {
+		if err := model.LockBelloBuddyPlans(tx, planID, input.FilterPlanID); err != nil {
+			return err
+		}
 		visibility, ownerID := "private", userID
 		if administrator {
 			visibility, ownerID = "public", 0
@@ -525,6 +535,38 @@ func saveBelloBuddyPlan(userID, planID int, administrator, all bool, input Bello
 		if planID == 0 {
 			if input.ExpectedVersion != 0 {
 				return belloInvalid("新方案不能提供旧版本")
+			}
+			var creator model.User
+			if err := tx.Select("username", "display_name").First(&creator, userID).Error; err != nil {
+				return err
+			}
+			creatorName := strings.TrimSpace(creator.DisplayName)
+			if creatorName == "" {
+				creatorName = strings.TrimSpace(creator.Username)
+			}
+			creatorName, _, _ = strings.Cut(creatorName, "-")
+			creatorName = strings.TrimSpace(creatorName)
+			if creatorName == "" {
+				return belloInvalid("当前账号缺少有效姓名，请完善账号名称后新建方案")
+			}
+			name := strings.TrimSpace(input.Name)
+			if !strings.HasSuffix(name, "-"+creatorName) {
+				name += "-" + creatorName
+			}
+			if utf8.RuneCountInString(name) > 128 {
+				return belloInvalid("方案名称加上创建人姓名后不能超过 128 个字")
+			}
+			nameKey := "name"
+			if input.Kind == "communication" {
+				nameKey = "scheme_name"
+			}
+			content, err := sjson.SetBytes(input.Content, nameKey, name)
+			if err != nil {
+				return belloInvalid("无法更新新方案名称")
+			}
+			input.Name, input.Content = name, content
+			if err := ValidateBelloBuddyPlan(input); err != nil {
+				return err
 			}
 			plan = model.BelloBuddyPlan{Kind: input.Kind, Name: input.Name, Visibility: visibility, OwnerID: ownerID, Enabled: *input.Enabled, Content: string(input.Content), SchemaVersion: input.SchemaVersion, Version: 1, FilterPlanID: input.FilterPlanID, CreatedAt: now, UpdatedAt: now}
 			return tx.Create(&plan).Error
@@ -671,6 +713,13 @@ func SaveBelloBuddyJobConfigs(userID int, accountKey string, inputs []BelloBuddy
 	}
 	result := &BelloBuddyJobsConfig{}
 	err := model.WithBelloBuddyAccount(userID, accountKey, false, func(tx *gorm.DB, account *model.BelloBuddyAccount) error {
+		planIDs := make([]int, 0, len(inputs)*2)
+		for _, input := range inputs {
+			planIDs = append(planIDs, input.FilterPlanID, input.CommunicationID)
+		}
+		if err := model.LockBelloBuddyPlans(tx, planIDs...); err != nil {
+			return err
+		}
 		if err := AdvanceBelloBuddyAccount(tx, account); err != nil {
 			return err
 		}
@@ -722,7 +771,12 @@ func GetBelloBuddyRuntimeConfig(userID int, accountKey string, input BelloBuddyR
 		return nil, belloInvalid("运行器版本、Schema 或职位集合无效")
 	}
 	result := &BelloBuddyRuntimeConfig{SchemaVersion: BelloBuddySchemaVersion, FetchedAt: common.GetTimestamp(), Jobs: []BelloBuddyRuntimeJob{}, Plans: []BelloBuddyPlanDetail{}, PlanAliases: map[int]string{}}
-	err := model.WithBelloBuddyAccount(userID, accountKey, false, func(tx *gorm.DB, account *model.BelloBuddyAccount) error {
+	policy, err := GetBelloBuddyResumePolicy(model.DB, userID)
+	if err != nil {
+		return nil, err
+	}
+	result.UserPolicy = policy
+	err = model.WithBelloBuddyAccount(userID, accountKey, false, func(tx *gorm.DB, account *model.BelloBuddyAccount) error {
 		result.Account = *account
 		seenJobs := make(map[string]bool)
 		seenPlans := make(map[int]bool)

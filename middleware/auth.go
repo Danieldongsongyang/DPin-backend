@@ -28,6 +28,7 @@ const (
 	accessTokenLookupContextKey   = "access_token_lookup"
 	accessTokenIdentityContextKey = "access_token_identity"
 	accessTokenSessionRequiredMsg = "a dashboard login session is required"
+	dpinDesktopAuthContextKey     = "dpin_desktop_auth"
 )
 
 type dashboardCredentialKind int
@@ -135,6 +136,13 @@ func UserAuth() func(c *gin.Context) {
 	}
 }
 
+func DPinUserAuth() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		c.Set(dpinDesktopAuthContextKey, service.DPinDesktopSessionAllowed(c.Request))
+		authHelper(c, common.RoleCommonUser)
+	}
+}
+
 func AdminAuth() func(c *gin.Context) {
 	return func(c *gin.Context) {
 		authHelper(c, common.RoleAdminUser)
@@ -207,7 +215,7 @@ func classifyDashboardCredential(c *gin.Context) (*model.UserBase, service.AuthI
 	if !ok {
 		return nil, service.AuthIdentity{}, dashboardCredentialUnmatched, nil
 	}
-	identity, internal, err := service.ParseDashboardAccessToken(raw)
+	identity, internal, err := service.ParseRequestAccessToken(raw, c.GetBool(dpinDesktopAuthContextKey))
 	if internal {
 		if err != nil {
 			return nil, service.AuthIdentity{}, dashboardCredentialInternal, err

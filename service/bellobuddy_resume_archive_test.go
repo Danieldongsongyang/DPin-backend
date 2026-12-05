@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -33,6 +34,7 @@ type resumeFakeFeishu struct {
 	fault                                     string
 	hrType                                    string
 	multiple                                  bool
+	talentRead                                func(context.Context, string, *FeishuArchiveRecord) (*FeishuArchiveRecord, error)
 }
 
 func (f *resumeFakeFeishu) Field(_ context.Context, _ string, id string) (*FeishuArchiveField, error) {
@@ -63,14 +65,23 @@ func (f *resumeFakeFeishu) Field(_ context.Context, _ string, id string) (*Feish
 	}{Name: "F1_TEST_B"})
 	return field, nil
 }
-func (f *resumeFakeFeishu) Get(_ context.Context, _ string, id string) (*FeishuArchiveRecord, error) {
+func (f *resumeFakeFeishu) Get(ctx context.Context, table string, id string) (*FeishuArchiveRecord, error) {
+	if f.fault == "job_get_unavailable" && table == f.config.Target.JobTable {
+		return nil, resumeUnknown("CLI_TIMEOUT")
+	}
 	record := f.records[id]
 	if record == nil {
 		return nil, resumeUnknown("FEISHU_RECORD_MISSING")
 	}
+	if table == f.config.Target.TalentTable && f.talentRead != nil {
+		return f.talentRead(ctx, id, record)
+	}
 	return record, nil
 }
 func (f *resumeFakeFeishu) Search(_ context.Context, _ string, field, value string) ([]FeishuArchiveRecord, error) {
+	if f.fault == "talent_search_unavailable" {
+		return nil, resumeUnknown("CLI_TIMEOUT")
+	}
 	records := []FeishuArchiveRecord{}
 	for _, record := range f.records {
 		if record.Fields[field] == value {
@@ -212,7 +223,7 @@ func TestBelloBuddyResumeArchiveDatabaseMatrix(t *testing.T) {
 			oldMain, oldLog := common.MainDatabaseType(), common.LogDatabaseType()
 			common.SetDatabaseTypes(dialect, dialect)
 			t.Cleanup(func() { common.SetDatabaseTypes(oldMain, oldLog) })
-			base := []any{&model.User{}, &model.BelloBuddyAccount{}, &model.BelloBuddyJob{}}
+			base := []any{&model.Option{}, &model.User{}, &model.BelloBuddyAccount{}, &model.BelloBuddyJob{}}
 			tables := append(base, model.BelloBuddyResumeModels()...)
 			t.Cleanup(func() {
 				for i := len(tables) - 1; i >= 0; i-- {
@@ -239,9 +250,20 @@ func TestBelloBuddyResumeArchiveDatabaseMatrix(t *testing.T) {
 				require.NoError(t, db.Migrator().DropTable(tables[i]))
 			}
 			// 最新主模型先建库并保留代表性账号／职位，再升级新增归档模型。
-			require.NoError(t, db.AutoMigrate(&model.User{}, &legacyCatalogAccount{}, &model.BelloBuddyJob{}))
+			require.NoError(t, db.AutoMigrate(&model.Option{}, &model.User{}, &legacyCatalogAccount{}, &model.BelloBuddyJob{}))
 			users := []model.User{{Id: 1, Username: "F1_TEST", DisplayName: "不作为HR匹配来源", Status: common.UserStatusEnabled, AffCode: "f1_a"}, {Id: 2, Username: "F1_TEST_B", Status: common.UserStatusEnabled, AffCode: "f1_b"}}
 			require.NoError(t, db.Create(&users).Error)
+			t.Run("administrator_resume_policy_defaults_off_and_is_per_user", func(t *testing.T) {
+				require.ErrorIs(t, RequireBelloBuddyResumeUpload(db, 1), ErrBelloBuddyResumeUploadDisabled)
+				require.NoError(t, SaveBelloBuddyResumePolicy(db, 1, true))
+				require.NoError(t, RequireBelloBuddyResumeUpload(db, 1))
+				require.ErrorIs(t, RequireBelloBuddyResumeUpload(db, 2), ErrBelloBuddyResumeUploadDisabled)
+				require.NoError(t, SaveBelloBuddyResumePolicy(db, 1, false))
+				require.ErrorIs(t, RequireBelloBuddyResumeUpload(db, 1), ErrBelloBuddyResumeUploadDisabled)
+			})
+			for _, user := range users {
+				require.NoError(t, SaveBelloBuddyResumePolicy(db, user.Id, true))
+			}
 			accounts := []legacyCatalogAccount{{UserID: 1, AccountKey: "account-A", AccountHash: model.BelloBuddyIdentityHash("account-A"), DisplayName: "F1_TEST A", Platform: "boss", Version: 1}, {UserID: 1, AccountKey: "account-B", AccountHash: model.BelloBuddyIdentityHash("account-B"), Platform: "boss", Version: 1}, {UserID: 2, AccountKey: "account-A", AccountHash: model.BelloBuddyIdentityHash("account-A"), Platform: "boss", Version: 1}}
 			require.NoError(t, db.Create(&accounts).Error)
 			jobs := []model.BelloBuddyJob{{AccountID: 1, JobID: "job-A", JobHash: model.BelloBuddyIdentityHash("job-A"), Name: "F1_TEST岗位", Version: 1}, {AccountID: 2, JobID: "job-A", JobHash: model.BelloBuddyIdentityHash("job-A"), Name: "F1_TEST岗位", Version: 1}, {AccountID: 3, JobID: "job-A", JobHash: model.BelloBuddyIdentityHash("job-A"), Name: "F1_TEST岗位", Version: 1}, {AccountID: 1, JobID: "job-B", JobHash: model.BelloBuddyIdentityHash("job-B"), Name: "F1_TEST岗位", Version: 1}}
@@ -331,6 +353,17 @@ func TestBelloBuddyResumeArchiveDatabaseMatrix(t *testing.T) {
 					require.NoError(t, err)
 					assert.Equal(t, "queued", task.State)
 					if scenario == "normal" {
+						require.NoError(t, SaveBelloBuddyResumePolicy(db, 1, false))
+						reader := bytes.NewReader(pdf)
+						_, err := engine.Accept(context.Background(), 1, "account-A", "job-A", "resume.pdf", input, reader)
+						require.ErrorIs(t, err, ErrBelloBuddyResumeUploadDisabled)
+						assert.Equal(t, len(pdf), reader.Len(), "关闭时不读取 PDF")
+						require.NoError(t, engine.RunOnce(context.Background()))
+						assert.Zero(t, backend.uploads)
+						assert.Zero(t, backend.talentWrites)
+						require.NoError(t, db.First(task, task.ID).Error)
+						assert.Equal(t, "queued", task.State)
+						require.NoError(t, SaveBelloBuddyResumePolicy(db, 1, true))
 						duplicate := *task
 						duplicate.ID = 0
 						duplicate.ArchiveID = "F1_TEST_CONSTRAINT"
@@ -452,7 +485,7 @@ func TestBelloBuddyResumeArchiveDatabaseMatrix(t *testing.T) {
 							require.NoError(t, engine.RunOnce(context.Background()))
 						}
 						assert.Equal(t, 4, backend.talentWrites)
-						assert.Equal(t, 4, backend.jobWrites)
+						assert.Equal(t, 3, backend.jobWrites, "同一 DPin 用户的同一岗位跨来源复用")
 						var scope model.BelloBuddyResumeScope
 						require.NoError(t, db.First(&scope, task.ScopeID).Error)
 						record := backend.records[scope.RecordID]
@@ -490,10 +523,293 @@ func TestBelloBuddyResumeArchiveDatabaseMatrix(t *testing.T) {
 					assert.Error(t, err)
 				})
 			}
+			t.Run("talent_confirmation", func(t *testing.T) { verifyTalentConfirmation(t, db) })
 			t.Run("job_catalog_contracts", func(t *testing.T) { verifyJobCatalogContracts(t, db) })
 			t.Run("stable_job_identity", func(t *testing.T) { verifyStableJobIdentity(t, db) })
+			t.Run("user_job_identity", func(t *testing.T) { verifyUserJobIdentity(t, db) })
+			t.Run("deleted_job_recovery", func(t *testing.T) { verifyDeletedJobRecovery(t, db) })
+			t.Run("stable_talent_identity", func(t *testing.T) { verifyStableTalentIdentity(t, db) })
 		})
 	}
+}
+
+func TestResumeTalentConfirmationCanBeCanceledWhileWaiting(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+		require.NoError(t, err)
+		sqlDB, err := db.DB()
+		require.NoError(t, err)
+		defer sqlDB.Close()
+		sqlDB.SetMaxOpenConns(1)
+		require.NoError(t, db.AutoMigrate(&model.Option{}, &model.BelloBuddyResumeScope{}, &model.BelloBuddyResumeLease{}))
+		scope := model.BelloBuddyResumeScope{ID: 1, ScopeKey: "confirmation-scope", UserID: 1, AccountID: 1, JobID: 1, CandidateID: "candidate", JobMapID: 1, Target: "{}"}
+		require.NoError(t, db.Create(&scope).Error)
+		require.NoError(t, SaveBelloBuddyResumePolicy(db, 1, true))
+		lease := model.BelloBuddyResumeLease{ID: "confirmation-lease", Owner: "confirmation-worker", ExpiresAt: time.Now().Add(time.Minute).Unix(), BusyArchiveID: 1}
+		require.NoError(t, db.Create(&lease).Error)
+		config := ResumeArchiveConfig{Target: FeishuArchiveTarget{TalentTable: "talents", Fields: map[string]string{"owner": "owner", "account_id": "account_id", "archive_key": "archive_key"}}}
+		backend := &resumeFakeFeishu{config: config, records: map[string]*FeishuArchiveRecord{"rec-confirm": {ID: "rec-confirm", Fields: map[string]any{"account_id": "account", "archive_key": "key"}}}}
+		engine := &BelloBuddyResumeEngine{DB: db, Config: config, Backend: backend}
+		identity := &resumeTalentIdentity{fields: map[string]any{"owner": "owner"}, keys: map[string]bool{"key": true}, accounts: map[string]bool{"account": true}}
+		ctx, cancel := context.WithCancel(context.WithValue(context.Background(), resumeLeaseContextKey{}, resumeLeaseIdentity{Key: lease.ID, Owner: lease.Owner}))
+		defer cancel()
+		started, done := make(chan struct{}), make(chan error, 1)
+		reads := 0
+		backend.talentRead = func(_ context.Context, _ string, record *FeishuArchiveRecord) (*FeishuArchiveRecord, error) {
+			reads++
+			if reads == 1 {
+				close(started)
+			}
+			return record, nil
+		}
+		go func() {
+			_, err := engine.confirmTalentRecord(ctx, &model.BelloBuddyResumeArchive{ID: 1, ScopeID: scope.ID, ArchiveID: "confirmation-test"}, identity, "rec-confirm")
+			done <- err
+		}()
+		<-started
+		// The first read is finished and the confirmation is now blocked on its retry timer.
+		synctest.Wait()
+		cancel()
+		require.ErrorIs(t, <-done, context.Canceled)
+		require.Equal(t, 1, reads, "cancellation during the wait must not issue another read")
+		synctest.Wait()
+	})
+}
+
+func TestResumeTalentEvidenceDiagnosticsDoNotIncludeCandidateValues(t *testing.T) {
+	target := FeishuArchiveTarget{Fields: map[string]string{}}
+	for _, name := range []string{"owner", "platform", "candidate_id", "job_link", "archive_key", "account_id"} {
+		target.Fields[name] = "fld_" + name
+	}
+	identity := &resumeTalentIdentity{fields: map[string]any{"fld_owner": "private-owner", "fld_platform": "boss", "fld_candidate_id": "private-candidate", "fld_job_link": []map[string]any{{"id": "private-job"}}}, keys: map[string]bool{"private-key": true}, accounts: map[string]bool{"private-account": true}}
+	record := &FeishuArchiveRecord{ID: "rec-test", Fields: map[string]any{"fld_owner": nil, "fld_platform": 42, "fld_candidate_id": "other-private-candidate", "fld_job_link": []any{map[string]any{"id": "other-private-job"}}, "fld_account_id": 42}}
+	differences := identity.differences(record, target)
+	require.ElementsMatch(t, []resumeTalentEvidenceDifference{{"owner", "missing"}, {"platform", "type_mismatch"}, {"candidate_id", "value_mismatch"}, {"job_link", "value_mismatch"}, {"archive_key", "missing"}, {"account_id", "type_mismatch"}}, differences)
+	encoded, err := common.Marshal(differences)
+	require.NoError(t, err)
+	require.NotContains(t, string(encoded), "private-")
+	require.False(t, identity.matches(record, target))
+}
+
+func verifyTalentConfirmation(t *testing.T, db *gorm.DB) {
+	for _, scenario := range []struct {
+		name           string
+		invisibleReads int
+		failure        string
+	}{
+		{"first_reread_recovers", 1, ""},
+		{"third_reread_recovers", 3, ""},
+		{"four_failed_reads_remain_blocked", 4, "TALENT_RECORD_EVIDENCE_CONFLICT"},
+		{"wrong_identity_is_never_uploaded", 4, "TALENT_RECORD_EVIDENCE_CONFLICT"},
+		{"missing_record_keeps_original_code", 4, "FEISHU_RECORD_MISSING"},
+		{"permission_failure_is_not_retried", 1, "FEISHU_PERMISSION_DENIED"},
+		{"network_failure_keeps_original_code", 1, "CLI_TIMEOUT"},
+		{"cancellation_stops_before_reread", 1, ""},
+		{"upload_disabled_stops_before_reread", 1, ""},
+		{"lost_lease_stops_before_reread", 1, ""},
+		{"confirmed_receipt_recovers_without_search_or_creation", 1, "CLI_TIMEOUT"},
+		{"confirmed_receipt_for_other_task_is_rejected", 1, "CLI_TIMEOUT"},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			engine, backend := jobCatalogTestEngine(t, db)
+			require.NoError(t, SaveBelloBuddyResumePolicy(db, 1, true))
+			t.Cleanup(func() { require.NoError(t, SaveBelloBuddyResumePolicy(db, 1, true)) })
+			task, err := engine.Accept(context.Background(), 1, "account-A", "job-A", "resume.pdf", BelloBuddyResumeInput{ClientUploadID: "confirm-upload", CandidateID: "confirm-candidate", CandidateName: "合成应聘者", DownloadedAt: time.Now().UnixMilli()}, bytes.NewReader(resumeFixturePDF("confirmation")))
+			require.NoError(t, err)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			reads := 0
+			backend.talentRead = func(_ context.Context, _ string, record *FeishuArchiveRecord) (*FeishuArchiveRecord, error) {
+				reads++
+				switch scenario.name {
+				case "permission_failure_is_not_retried", "network_failure_keeps_original_code", "confirmed_receipt_recovers_without_search_or_creation", "confirmed_receipt_for_other_task_is_rejected":
+					return nil, resumeUnknown(scenario.failure)
+				case "missing_record_keeps_original_code":
+					return nil, resumeUnknown("FEISHU_RECORD_MISSING")
+				case "cancellation_stops_before_reread":
+					cancel()
+				case "upload_disabled_stops_before_reread":
+					require.NoError(t, SaveBelloBuddyResumePolicy(db, 1, false))
+				case "lost_lease_stops_before_reread":
+					require.NoError(t, db.Model(&model.BelloBuddyResumeLease{}).Where("busy_archive_id = ?", task.ID).Update("owner", "another-worker").Error)
+				}
+				if reads > scenario.invisibleReads {
+					return record, nil
+				}
+				fields := make(map[string]any, len(record.Fields))
+				for key, value := range record.Fields {
+					fields[key] = value
+				}
+				fields[engine.Config.Target.Fields["owner"]] = nil
+				if scenario.name == "wrong_identity_is_never_uploaded" {
+					fields[engine.Config.Target.Fields["owner"]] = "another-owner"
+				}
+				return &FeishuArchiveRecord{ID: record.ID, Fields: fields}, nil
+			}
+			err = engine.RunOnce(ctx)
+			require.NoError(t, db.First(task, task.ID).Error)
+			require.Equal(t, 1, backend.talentWrites, "a successful create must never be repeated during confirmation")
+			if scenario.name == "first_reread_recovers" || scenario.name == "third_reread_recovers" {
+				require.NoError(t, err)
+				require.Equal(t, "archived", task.State)
+				require.Equal(t, 1, backend.uploads)
+				return
+			}
+			require.Zero(t, backend.uploads)
+			switch scenario.name {
+			case "cancellation_stops_before_reread":
+				require.ErrorIs(t, err, context.Canceled)
+				require.Equal(t, 1, reads)
+			case "upload_disabled_stops_before_reread":
+				require.NoError(t, err)
+				require.Equal(t, "queued", task.State)
+				require.Equal(t, 1, reads)
+			case "lost_lease_stops_before_reread":
+				require.Error(t, err)
+				require.Equal(t, "processing", task.State)
+				require.Equal(t, 1, reads)
+			default:
+				require.Error(t, err)
+				require.Equal(t, "blocked", task.State)
+				require.Equal(t, scenario.failure, task.ErrorCode)
+				expectedReads := 1
+				if scenario.invisibleReads == 4 {
+					expectedReads = 4
+				}
+				require.Equal(t, expectedReads, reads)
+			}
+			if scenario.name == "confirmed_receipt_recovers_without_search_or_creation" || scenario.name == "confirmed_receipt_for_other_task_is_rejected" {
+				backend.talentRead = nil
+				backend.fault = "talent_search_unavailable"
+				if scenario.name == "confirmed_receipt_for_other_task_is_rejected" {
+					require.NoError(t, db.Model(&model.BelloBuddyResumeAttempt{}).Where("id = ?", task.AttemptID).Update("archive_id", task.ID+1).Error)
+				}
+				_, err = engine.Reconcile(1, task.ArchiveID)
+				require.NoError(t, err)
+				err = engine.RunOnce(context.Background())
+				require.NoError(t, db.First(task, task.ID).Error)
+				if scenario.name == "confirmed_receipt_for_other_task_is_rejected" {
+					require.Error(t, err)
+					require.Equal(t, "ARCHIVE_RECEIPT_INVALID", task.ErrorCode)
+					require.Equal(t, 1, backend.talentWrites)
+					require.Zero(t, backend.uploads)
+					return
+				}
+				require.NoError(t, err)
+				require.Equal(t, "archived", task.State)
+				require.Equal(t, 1, backend.talentWrites)
+				require.Equal(t, 1, backend.uploads)
+			}
+		})
+	}
+}
+
+func verifyStableTalentIdentity(t *testing.T, db *gorm.DB) {
+	engine, backend := jobCatalogTestEngine(t, db)
+	ctx := context.Background()
+	online := true
+	observed := time.Now().UnixMilli() - 10000
+	register := func(slot, boss string) {
+		t.Helper()
+		observed++
+		_, err := engine.AcceptJobCatalog(1, slot, BelloBuddyCatalogInput{ClientSyncID: slot, PlatformAccountID: boss, ObservedAt: observed, Trigger: "login", DisplayName: "招聘账号", Jobs: []BelloBuddyCatalogJob{{JobID: "talent-job", Name: "客服", Online: &online}}})
+		require.NoError(t, err)
+		require.NoError(t, engine.RunOnce(ctx))
+	}
+	upload := func(slot, id, candidate, version string) *model.BelloBuddyResumeArchive {
+		t.Helper()
+		task, err := engine.Accept(ctx, 1, slot, "talent-job", "renamed.pdf", BelloBuddyResumeInput{ClientUploadID: id, CandidateID: candidate, CandidateName: "同名候选人", DownloadedAt: time.Now().UnixMilli()}, bytes.NewReader(resumeFixturePDF(version)))
+		require.NoError(t, err)
+		require.NoError(t, engine.RunOnce(ctx))
+		task, err = engine.Get(1, task.ArchiveID)
+		require.NoError(t, err)
+		require.Equal(t, "archived", task.State)
+		return task
+	}
+	register("talent-old-slot", "talent-boss")
+	first := upload("talent-old-slot", "talent-first", "talent-A", "v1")
+	var original model.BelloBuddyResumeScope
+	require.NoError(t, db.First(&original, first.ScopeID).Error)
+	backend.records[original.RecordID].Fields["manual_review"] = "保留人工备注"
+
+	register("talent-new-slot", "talent-boss")
+	second := upload("talent-new-slot", "talent-retry", "talent-A", "v1")
+	var alias model.BelloBuddyResumeScope
+	require.NoError(t, db.First(&alias, second.ScopeID).Error)
+	assert.NotEqual(t, original.ID, alias.ID, "接收回执保留各自客户端归属")
+	assert.Equal(t, original.RecordID, alias.RecordID, "同一平台账号、岗位、候选人复用人才行")
+	assert.Equal(t, 1, backend.talentWrites)
+	assert.Equal(t, 1, backend.uploads, "文件名及本地槽位变化不能重复上传相同内容")
+	assert.Equal(t, original.ScopeKey, backend.records[original.RecordID].Fields[engine.Config.Target.Fields["archive_key"]])
+
+	newest := upload("talent-new-slot", "talent-update", "talent-A", "v2")
+	assert.Equal(t, 2, backend.uploads)
+	attachments, err := resumeAttachmentList(backend.records[original.RecordID], engine.Config.Target.Fields["resume"])
+	require.NoError(t, err)
+	require.Len(t, attachments, 1, "更新简历清理同一人才行里已登记的旧版附件")
+	assert.Equal(t, newest.FileToken, attachments[0].Token)
+	assert.Equal(t, "保留人工备注", backend.records[original.RecordID].Fields["manual_review"])
+
+	register("talent-third-slot", "talent-boss")
+	upload("talent-third-slot", "talent-third", "talent-A", "v2")
+	assert.Equal(t, 1, backend.talentWrites)
+	assert.Equal(t, 2, backend.uploads)
+
+	upload("talent-third-slot", "talent-other-candidate", "talent-B", "v2")
+	assert.Equal(t, 2, backend.talentWrites, "同名或相同文件不能合并不同候选人")
+	register("talent-other-account", "other-talent-boss")
+	upload("talent-other-account", "talent-other-account", "talent-A", "v2")
+	assert.Equal(t, 3, backend.talentWrites, "不同真实招聘账号保持独立归属")
+
+	var account model.BelloBuddyAccount
+	var job model.BelloBuddyJob
+	require.NoError(t, db.Where("user_id = ? AND account_hash = ?", 1, model.BelloBuddyIdentityHash("talent-third-slot")).First(&account).Error)
+	require.NoError(t, db.Where("account_id = ? AND job_hash = ?", account.ID, model.BelloBuddyIdentityHash("talent-job")).First(&job).Error)
+	fields := map[string]string{}
+	for _, key := range []string{"status", "speed", "accuracy", "duration", "finished_at", "count", "attempt_id", "article", "verification", "errors", "typed", "correct"} {
+		fields[key] = "fld_typing_" + key
+	}
+	typing := &BelloBuddyTypingEngine{Resume: engine, Config: BelloBuddyTypingConfig{Fields: fields, ArticleName: "客服测评"}}
+	recordID, err := typing.syncState(ctx, &BelloBuddyTypingState{ScopeKey: typingScopeKey(engine.Config.Target, 1, account.ID, job.ID, "talent-A"), UserID: 1, AccountID: account.ID, JobID: job.ID, CandidateID: "talent-A", Attempts: []BelloBuddyTypingAttempt{{ID: "talent-typing", FinishedAt: time.Now().UnixMilli()}}})
+	require.NoError(t, err)
+	assert.Equal(t, original.RecordID, recordID, "测评与简历归档使用同一人才身份")
+	assert.Equal(t, 3, backend.talentWrites)
+
+	for _, slot := range []string{"talent-old-slot", "talent-new-slot"} {
+		var typingAccount model.BelloBuddyAccount
+		var typingJob model.BelloBuddyJob
+		require.NoError(t, db.Where("user_id = ? AND account_hash = ?", 1, model.BelloBuddyIdentityHash(slot)).First(&typingAccount).Error)
+		require.NoError(t, db.Where("account_id = ? AND job_hash = ?", typingAccount.ID, model.BelloBuddyIdentityHash("talent-job")).First(&typingJob).Error)
+		_, err := typing.syncState(ctx, &BelloBuddyTypingState{ScopeKey: typingScopeKey(engine.Config.Target, 1, typingAccount.ID, typingJob.ID, "typing-before-resume"), UserID: 1, AccountID: typingAccount.ID, JobID: typingJob.ID, CandidateID: "typing-before-resume", Attempts: []BelloBuddyTypingAttempt{{ID: "typing-first", FinishedAt: time.Now().UnixMilli()}}})
+		require.NoError(t, err)
+	}
+	assert.Equal(t, 4, backend.talentWrites, "还没有简历归档的测评记录也须跨槽位复用")
+
+	// 旧版留下的重复行保留人工内容；新的来源不能再新建第三行。
+	legacyData, err := common.Marshal(backend.records[original.RecordID].Fields)
+	require.NoError(t, err)
+	legacyFields := map[string]any{}
+	require.NoError(t, common.Unmarshal(legacyData, &legacyFields))
+	legacyFields[engine.Config.Target.Fields["archive_key"]] = alias.ScopeKey
+	legacyFields[engine.Config.Target.Fields["account_id"]] = "talent-new-slot"
+	legacyFields["manual_review"] = "重复行上的人工备注"
+	backend.records["rec_legacy_duplicate"] = &FeishuArchiveRecord{ID: "rec_legacy_duplicate", Fields: legacyFields}
+	require.NoError(t, db.Model(&alias).Update("record_id", "rec_legacy_duplicate").Error)
+	register("talent-fourth-slot", "talent-boss")
+	previousUploads := backend.uploads
+	fourth := upload("talent-fourth-slot", "talent-after-duplicates", "talent-A", "v2")
+	var fourthScope model.BelloBuddyResumeScope
+	require.NoError(t, db.First(&fourthScope, fourth.ScopeID).Error)
+	assert.Equal(t, original.RecordID, fourthScope.RecordID)
+	assert.Equal(t, 4, backend.talentWrites)
+	assert.Equal(t, previousUploads, backend.uploads)
+	assert.Equal(t, "重复行上的人工备注", backend.records["rec_legacy_duplicate"].Fields["manual_review"])
+
+	backend.fault = "talent_search_unavailable"
+	_, err = engine.Accept(ctx, 1, "talent-third-slot", "talent-job", "resume.pdf", BelloBuddyResumeInput{ClientUploadID: "talent-search-failed", CandidateID: "talent-C", DownloadedAt: time.Now().UnixMilli()}, bytes.NewReader(resumeFixturePDF("v3")))
+	require.NoError(t, err)
+	require.Error(t, engine.RunOnce(ctx))
+	assert.Equal(t, 4, backend.talentWrites, "查询失败不能作为未找到候选人而继续建行")
 }
 
 func TestFeishuDateReadbackPreservesTextAndInstant(t *testing.T) {
@@ -662,7 +978,7 @@ func verifyJobCatalogContracts(t *testing.T, db *gorm.DB) {
 	var scope model.BelloBuddyResumeScope
 	require.NoError(t, db.First(&scope, task.ScopeID).Error)
 	assert.Equal(t, mapping.ID, scope.JobMapID)
-	// 相同平台职位在另一个招聘账号／产品用户下保持独立。
+	// 相同平台职位跨招聘来源复用，另一 DPin 用户仍独立。
 	for i, identity := range []struct {
 		user    int
 		account string
@@ -675,7 +991,7 @@ func verifyJobCatalogContracts(t *testing.T, db *gorm.DB) {
 		require.NoError(t, engine.RunOnce(context.Background()))
 	}
 	input.PlatformAccountID = "boss-A"
-	assert.Equal(t, 3, backend.jobWrites)
+	assert.Equal(t, 2, backend.jobWrites)
 	// 更新响应丢失：重建engine先按旧尝试读回，成功后不重复调用更新。
 	input.ClientSyncID = "update-lost"
 	input.ObservedAt++
@@ -790,23 +1106,23 @@ func verifyStableJobIdentity(t *testing.T, db *gorm.DB) {
 	require.Error(t, err)
 	assert.Equal(t, "JOB_IDENTITY_CONFLICT", resumeFailureCode(err))
 
-	// 相同岗位 ID，另一真实 BOSS 账号或另一 DPin 用户仍独立。
+	// 招聘来源不参与岗位去重，DPin 用户仍是隔离边界。
 	other := makeInput("identity-other-boss", "another-boss", "identity-job", "同名岗位")
 	_, err = engine.AcceptJobCatalog(1, "identity-other-slot", other)
 	require.NoError(t, err)
 	require.NoError(t, engine.RunOnce(context.Background()))
-	assert.NotEqual(t, oldMapping.RecordID, readMap("identity-other-slot", other.ClientSyncID).RecordID)
+	assert.Equal(t, oldMapping.RecordID, readMap("identity-other-slot", other.ClientSyncID).RecordID)
 	otherUser := makeInput("identity-other-user", "stable-boss", "identity-job", "同名岗位")
 	_, err = engine.AcceptJobCatalog(2, "identity-user2-slot", otherUser)
 	require.NoError(t, err)
 	require.NoError(t, engine.RunOnce(context.Background()))
-	assert.Equal(t, 3, backend.jobWrites)
+	assert.Equal(t, 2, backend.jobWrites)
 
-	// 数据库没有映射时，精确稳定标记可恢复；未知旧行或旧客户端身份缺失不能盲目新建。
+	// 数据库没有映射时，按登录者和岗位编号恢复，历史来源标记不影响去重。
 	for _, tc := range []struct{ name, remoteID, stableID, wantCode string }{
 		{"remote-stable", "dpin:1:boss:remote-boss", "remote-boss", ""},
-		{"remote-legacy", "acc_old_unknown", "remote-boss", "JOB_IDENTITY_AMBIGUOUS"},
-		{"remote-old-client", "dpin:1:boss:remote-boss", "", "JOB_IDENTITY_AMBIGUOUS"},
+		{"remote-legacy", "acc_old_unknown", "remote-boss", ""},
+		{"remote-old-client", "dpin:1:boss:remote-boss", "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			jobID, recordID := "job-"+tc.name, "rec-"+tc.name
@@ -847,7 +1163,7 @@ func verifyStableJobIdentity(t *testing.T, db *gorm.DB) {
 	assert.Equal(t, "blocked", failedReceipt.Jobs[0].State)
 	assert.Empty(t, readMap("failure-old-slot", failedOld.ClientSyncID).RecordID)
 
-	// 飞书已存在两条同身份行时，不挑一条覆盖或新增第三条。
+	// 飞书已存在两条同身份行时复用一条，保留历史关联，不新增第三条。
 	for _, recordID := range []string{"rec-duplicate-1", "rec-duplicate-2"} {
 		backend.records[recordID] = &FeishuArchiveRecord{ID: recordID, Fields: map[string]any{config.Target.Fields["hr"]: "F1_TEST", config.Target.Fields["job_name"]: "岗位", config.JobSync.Fields["platform"]: "BOSS直聘", config.JobSync.Fields["job_id"]: "duplicate-job", config.JobSync.Fields["account_id"]: "dpin:1:boss:duplicate-boss"}}
 	}
@@ -856,20 +1172,26 @@ func verifyStableJobIdentity(t *testing.T, db *gorm.DB) {
 	_, err = engine.AcceptJobCatalog(1, "duplicate-new-slot", duplicate)
 	require.NoError(t, err)
 	err = engine.RunOnce(context.Background())
-	require.Error(t, err)
-	assert.Equal(t, "JOB_IDENTITY_AMBIGUOUS", resumeFailureCode(err))
+	require.NoError(t, err)
+	assert.Equal(t, "rec-duplicate-1", readMap("duplicate-new-slot", duplicate.ClientSyncID).RecordID)
 	assert.Equal(t, before, backend.jobWrites)
 	assert.NotNil(t, backend.records["rec-duplicate-1"])
 	assert.NotNil(t, backend.records["rec-duplicate-2"])
 
-	// 代表升级前已存在的两个映射：绑定到同一真实账号后仍保留旧指向，新槽位明确受阻。
-	require.NoError(t, db.Model(&model.BelloBuddyAccount{}).Where("user_id = ? AND account_key = ?", 1, "identity-other-slot").Update("platform_account_id", "stable-boss").Error)
+	// 升级前的重复映射保留旧指向，新来源复用最早已登记的岗位行。
+	otherMapping := readMap("identity-other-slot", other.ClientSyncID)
+	duplicateData, err := common.Marshal(backend.records[oldMapping.RecordID].Fields)
+	require.NoError(t, err)
+	duplicateFields := map[string]any{}
+	require.NoError(t, common.Unmarshal(duplicateData, &duplicateFields))
+	backend.records["rec-known-job-duplicate"] = &FeishuArchiveRecord{ID: "rec-known-job-duplicate", Fields: duplicateFields}
+	require.NoError(t, db.Model(&otherMapping).Update("record_id", "rec-known-job-duplicate").Error)
 	knownDuplicate := makeInput("known-duplicate-input", "stable-boss", "identity-job", "岗位")
 	_, err = engine.AcceptJobCatalog(1, "known-duplicate-new-slot", knownDuplicate)
 	require.NoError(t, err)
 	err = engine.RunOnce(context.Background())
-	require.Error(t, err)
-	assert.Equal(t, "JOB_IDENTITY_AMBIGUOUS", resumeFailureCode(err))
+	require.NoError(t, err)
+	assert.Equal(t, oldMapping.RecordID, readMap("known-duplicate-new-slot", knownDuplicate.ClientSyncID).RecordID)
 	assert.Equal(t, before, backend.jobWrites)
 	assert.Equal(t, oldMapping.RecordID, readMap("identity-old-slot", legacy.ClientSyncID).RecordID)
 	assert.NotEqual(t, oldMapping.RecordID, readMap("identity-other-slot", other.ClientSyncID).RecordID)
@@ -892,6 +1214,148 @@ func verifyStableJobIdentity(t *testing.T, db *gorm.DB) {
 	unknownReceipt, err := engine.CatalogReceipt(1, "unknown-second-slot", unknownAlias.ClientSyncID)
 	require.NoError(t, err)
 	assert.Equal(t, "queued", unknownReceipt.Jobs[0].State)
+}
+
+func verifyDeletedJobRecovery(t *testing.T, db *gorm.DB) {
+	for _, sameSlot := range []bool{false, true} {
+		t.Run(fmt.Sprintf("same_slot_%t", sameSlot), func(t *testing.T) {
+			engine, backend := jobCatalogTestEngine(t, db)
+			ctx := context.Background()
+			online := true
+			input := BelloBuddyCatalogInput{ClientSyncID: "deleted-initial", PlatformAccountID: "deleted-boss", ObservedAt: time.Now().UnixMilli() - 10000, Trigger: "login", DisplayName: "F1_TEST", Jobs: []BelloBuddyCatalogJob{{JobID: "deleted-A", Name: "运营", Online: &online}, {JobID: "deleted-B", Name: "客服", Online: &online}, {JobID: "deleted-C", Name: "规划师", Online: &online}}}
+			initial, err := engine.AcceptJobCatalog(1, "deleted-old-slot", input)
+			require.NoError(t, err)
+			for range 3 {
+				require.NoError(t, engine.RunOnce(ctx))
+			}
+			initial, err = engine.CatalogReceipt(1, "deleted-old-slot", input.ClientSyncID)
+			require.NoError(t, err)
+			original := map[string]model.BelloBuddyResumeJobMap{}
+			for _, catalog := range initial.Jobs {
+				var mapping model.BelloBuddyResumeJobMap
+				require.NoError(t, db.First(&mapping, catalog.JobMapID).Error)
+				original[catalog.PlatformJobID] = mapping
+				if catalog.PlatformJobID == "deleted-C" {
+					continue
+				}
+				delete(backend.records, mapping.RecordID)
+				// 旧创建已有可信回执，但读回确认尚未完成；新槽位和原槽位都必须能恢复。
+				require.NoError(t, db.Model(&catalog).Updates(map[string]any{"state": "blocked", "error_code": "JOB_UPDATE_RESULT_UNKNOWN_OR_CHANGED", "attempt_id": mapping.AttemptID, "attempt_fields": mapping.ManagedFields}).Error)
+				if catalog.PlatformJobID == "deleted-A" {
+					require.NoError(t, db.Model(&mapping).Update("record_id", "").Error)
+				}
+			}
+			slot := "deleted-new-slot"
+			if sameSlot {
+				slot = "deleted-old-slot"
+			}
+			input.ClientSyncID, input.ObservedAt = "deleted-login", input.ObservedAt+1
+			_, err = engine.AcceptJobCatalog(1, slot, input)
+			require.NoError(t, err)
+			// 读取失败必须保留旧映射；查询失败也不能导致未经核对的创建。
+			for _, fault := range []string{"job_get_unavailable", "job_search_unavailable"} {
+				backend.fault = fault
+				for range 3 {
+					_ = engine.RunOnce(ctx)
+				}
+				assert.Equal(t, 3, backend.jobWrites)
+				backend.fault = ""
+				_, err = engine.ReconcileJobCatalog(1, slot, input.ClientSyncID)
+				require.NoError(t, err)
+			}
+			for range 3 {
+				require.NoError(t, engine.RunOnce(ctx))
+			}
+			receipt, err := engine.CatalogReceipt(1, slot, input.ClientSyncID)
+			require.NoError(t, err)
+			require.Len(t, receipt.Jobs, 3)
+			for _, catalog := range receipt.Jobs {
+				assert.Equal(t, "synced", catalog.State)
+				var mapping model.BelloBuddyResumeJobMap
+				require.NoError(t, db.First(&mapping, catalog.JobMapID).Error)
+				assert.NotEmpty(t, mapping.RecordID)
+				if catalog.PlatformJobID == "deleted-C" {
+					assert.Equal(t, original[catalog.PlatformJobID].RecordID, mapping.RecordID)
+				}
+			}
+			assert.Equal(t, 5, backend.jobWrites, "只补建两个被删除的岗位")
+			assert.Len(t, backend.records, 3)
+			// 已删除回执保留审计事实；旧映射行保留，账号/简历关联键不迁移。
+			for jobID, before := range original {
+				var mapping model.BelloBuddyResumeJobMap
+				require.NoError(t, db.First(&mapping, before.ID).Error)
+				assert.Equal(t, before.MapKey, mapping.MapKey)
+				if jobID != "deleted-C" {
+					var attempt model.BelloBuddyResumeAttempt
+					require.NoError(t, db.First(&attempt, "id = ?", before.AttemptID).Error)
+					assert.Equal(t, "record_deleted", attempt.State)
+					assert.NotEmpty(t, attempt.Receipt)
+				}
+			}
+			input.ClientSyncID, input.ObservedAt = "deleted-repeat-login", input.ObservedAt+1
+			_, err = engine.AcceptJobCatalog(1, "deleted-third-slot", input)
+			require.NoError(t, err)
+			for range 3 {
+				require.NoError(t, engine.RunOnce(ctx))
+			}
+			assert.Equal(t, 5, backend.jobWrites, "反复登录仍只有三个岗位")
+		})
+	}
+}
+
+func verifyUserJobIdentity(t *testing.T, db *gorm.DB) {
+	engine, backend := jobCatalogTestEngine(t, db)
+	ctx := context.Background()
+	online := true
+	observed := time.Now().UnixMilli() - 10000
+	syncJob := func(userID int, slot, boss, id, jobID string) model.BelloBuddyResumeJobMap {
+		t.Helper()
+		observed++
+		input := BelloBuddyCatalogInput{ClientSyncID: id, PlatformAccountID: boss, ObservedAt: observed, Trigger: "login", DisplayName: "招聘来源", Jobs: []BelloBuddyCatalogJob{{JobID: jobID, Name: "同名岗位", Online: &online}}}
+		_, err := engine.AcceptJobCatalog(userID, slot, input)
+		require.NoError(t, err)
+		require.NoError(t, engine.RunOnce(ctx))
+		receipt, err := engine.CatalogReceipt(userID, slot, id)
+		require.NoError(t, err)
+		require.Len(t, receipt.Jobs, 1)
+		var mapping model.BelloBuddyResumeJobMap
+		require.NoError(t, db.First(&mapping, receipt.Jobs[0].JobMapID).Error)
+		return mapping
+	}
+	original := syncJob(1, "user-job-slot-A", "user-boss-A", "user-job-first", "user-job-A")
+	backend.records[original.RecordID].Fields["manual_notes"] = "保留人工岗位说明"
+	updates := backend.jobUpdates
+	alias := syncJob(1, "user-job-slot-B", "user-boss-A", "user-job-login-again", "user-job-A")
+	assert.Equal(t, original.RecordID, alias.RecordID, "换电脑或槽位复用原岗位")
+	assert.Equal(t, updates, backend.jobUpdates, "资料不变时不重复写入飞书")
+	otherSource := syncJob(1, "user-job-slot-C", "user-boss-B", "user-job-other-source", "user-job-A")
+	assert.Equal(t, original.RecordID, otherSource.RecordID, "招聘来源账号不参与岗位去重")
+	assert.Equal(t, 1, backend.jobWrites)
+	assert.Equal(t, "保留人工岗位说明", backend.records[original.RecordID].Fields["manual_notes"])
+
+	legacy := syncJob(1, "user-job-legacy-A", "", "user-job-legacy-first", "user-job-A")
+	updates = backend.jobUpdates
+	legacyAgain := syncJob(1, "user-job-legacy-B", "", "user-job-legacy-again", "user-job-A")
+	assert.Equal(t, original.RecordID, legacy.RecordID)
+	assert.Equal(t, original.RecordID, legacyAgain.RecordID)
+	assert.Equal(t, updates, backend.jobUpdates, "旧客户端的本地槽位也不应造成重复更新")
+	assert.Equal(t, 1, backend.jobWrites)
+	otherUser := syncJob(2, "user-job-other-user", "user-boss-A", "user-job-user2", "user-job-A")
+	assert.NotEqual(t, original.RecordID, otherUser.RecordID, "不同 DPin 用户保持隔离")
+	otherJob := syncJob(1, "user-job-slot-A", "user-boss-A", "user-job-different-id", "user-job-B")
+	assert.NotEqual(t, original.RecordID, otherJob.RecordID, "同名而平台编号不同的岗位不能合并")
+	assert.Equal(t, 3, backend.jobWrites)
+
+	config := engine.Config
+	backend.records["rec-user-job-legacy"] = &FeishuArchiveRecord{ID: "rec-user-job-legacy", Fields: map[string]any{config.Target.Fields["hr"]: "F1_TEST", config.Target.Fields["job_name"]: "同名岗位", config.JobSync.Fields["platform"]: "BOSS直聘", config.JobSync.Fields["job_id"]: "user-job-legacy", config.JobSync.Fields["account_id"]: "acc_retired_computer", "manual_notes": "历史关联保留"}}
+	recovered := syncJob(1, "user-job-recovered", "user-boss-C", "user-job-recover", "user-job-legacy")
+	assert.Equal(t, "rec-user-job-legacy", recovered.RecordID, "本地没有映射时也按 DPin 登录者与岗位复用飞书行")
+	assert.Equal(t, 3, backend.jobWrites)
+	assert.Equal(t, "历史关联保留", backend.records[recovered.RecordID].Fields["manual_notes"])
+	backend.records["rec-user-job-other-owner"] = &FeishuArchiveRecord{ID: "rec-user-job-other-owner", Fields: map[string]any{config.Target.Fields["hr"]: "F1_TEST", config.Target.Fields["job_name"]: "同名岗位", config.JobSync.Fields["platform"]: "BOSS直聘", config.JobSync.Fields["job_id"]: "user-job-other-owner", config.JobSync.Fields["account_id"]: "dpin:2:boss:another-source"}}
+	isolated := syncJob(1, "user-job-owner-check", "user-boss-A", "user-job-owner-check", "user-job-other-owner")
+	assert.NotEqual(t, "rec-user-job-other-owner", isolated.RecordID, "有明确其他 DPin 用户编号的行不能被认领")
+	assert.Equal(t, "dpin:2:boss:another-source", backend.records["rec-user-job-other-owner"].Fields[config.JobSync.Fields["account_id"]])
 }
 
 type legacyResumeLease struct {

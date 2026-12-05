@@ -74,7 +74,7 @@ func prepareBelloBuddyAI(reply, guidance bool) gin.HandlerFunc {
 		}
 		var route *service.BelloBuddyAIRoute
 		var payload []byte
-		path, channelType := "/v1/systemone", constant.ChannelTypeTypeSafe
+		path, channelType := "/v1/chat/completions", constant.ChannelTypeOpenAI
 		if guidance {
 			var request service.BelloBuddyGuidanceInput
 			if common.UnmarshalBodyReusable(c, &request) != nil {
@@ -121,10 +121,11 @@ func prepareBelloBuddyAI(reply, guidance bool) gin.HandlerFunc {
 			path, channelType = "/v1/chat/completions", constant.ChannelTypeMaxKB
 		} else if !guidance {
 			if input.Input != "" || input.ConversationRef != "" {
-				abortBelloBuddyAI(c, &service.BelloBuddyError{Status: http.StatusBadRequest, Code: "INVALID_REQUEST", Message: "筛选请求必须使用 JEV 结构化协议"})
+				abortBelloBuddyAI(c, &service.BelloBuddyError{Status: http.StatusBadRequest, Code: "INVALID_REQUEST", Message: "筛选请求必须使用结构化方案和简历事实"})
 				return
 			}
 			payload, err = service.BuildBelloBuddyScreenRequest(input.Request)
+			c.Set("bello_ai_screen_request", input.Request)
 		}
 		if err != nil {
 			abortBelloBuddyAI(c, err)
@@ -160,7 +161,8 @@ func prepareBelloBuddyAI(reply, guidance bool) gin.HandlerFunc {
 		c.Set("bello_ai_route", route)
 		c.Set("bello_ai_reply", reply)
 		c.Set("bello_ai_guidance", guidance)
-		service.GetChannelConstraints(c).AddFilter(dto.ChannelFilter{Kind: dto.FilterChannelType, ChannelType: channelType})
+		c.Set("bello_ai_screen_failover", !reply && !guidance)
+		service.GetChannelConstraints(c).AddFilter(dto.ChannelFilter{Kind: dto.FilterChannelType, ChannelType: channelType, BelloBuddyScreen: !reply && !guidance})
 		if route.ChannelID > 0 {
 			service.GetChannelConstraints(c).AddPin(dto.ChannelPin{ChannelId: route.ChannelID, Source: dto.PinSourceBelloBuddy, Rank: -10, RetryMode: dto.PinRetrySingleAttempt})
 		}
@@ -224,7 +226,9 @@ func BelloBuddyAISelectedChannel() gin.HandlerFunc {
 			abortBelloBuddyAI(c, service.ErrBelloBuddyConfig)
 			return
 		}
-		service.GetChannelConstraints(c).AddPin(dto.ChannelPin{ChannelId: channelID, Source: dto.PinSourceBelloBuddy, Rank: -10, RetryMode: dto.PinRetrySingleAttempt})
+		if !c.GetBool("bello_ai_screen_failover") {
+			service.GetChannelConstraints(c).AddPin(dto.ChannelPin{ChannelId: channelID, Source: dto.PinSourceBelloBuddy, Rank: -10, RetryMode: dto.PinRetrySingleAttempt})
+		}
 		c.Next()
 	}
 }

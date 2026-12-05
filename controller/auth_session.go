@@ -22,7 +22,12 @@ func RefreshAuth(c *gin.Context) {
 		writeAuthSessionError(c, service.ErrRefreshTokenInvalid)
 		return
 	}
-	bundle, user, err := service.RefreshLoginSession(rawRefreshToken, c.GetHeader("X-Auth-Session"), c.ClientIP(), c.Request.UserAgent())
+	desktop := service.DPinDesktopSessionRequested(c.Request) && service.DPinDesktopSessionAllowed(c.Request)
+	refresh := service.RefreshLoginSession
+	if desktop {
+		refresh = service.RefreshDPinDesktopSession
+	}
+	bundle, user, err := refresh(rawRefreshToken, c.GetHeader("X-Auth-Session"), c.ClientIP(), c.Request.UserAgent())
 	if err != nil {
 		if errors.Is(err, service.ErrRefreshTokenInvalid) || errors.Is(err, service.ErrLoginSessionRevoked) {
 			service.ClearRefreshCookie(c)
@@ -31,16 +36,20 @@ func RefreshAuth(c *gin.Context) {
 		return
 	}
 	service.WriteRefreshCookie(c, bundle.RefreshToken)
+	data := gin.H{
+		"access_token":      bundle.AccessToken,
+		"token_type":        bundle.TokenType,
+		"access_expires_at": bundle.AccessExpiresAt,
+		"user":              buildSelfUserData(user),
+		"session":           bundle.Session,
+	}
+	if desktop {
+		data["session_mode"] = service.DPinDesktopSessionMode
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
-		"data": gin.H{
-			"access_token":      bundle.AccessToken,
-			"token_type":        bundle.TokenType,
-			"access_expires_at": bundle.AccessExpiresAt,
-			"user":              buildSelfUserData(user),
-			"session":           bundle.Session,
-		},
+		"data":    data,
 	})
 }
 
@@ -55,7 +64,11 @@ func AuthLogout(c *gin.Context) {
 	}
 
 	if rawAccessToken, ok := dashboardBearer(c.GetHeader("Authorization")); ok {
-		if identity, err := service.ParseAccessToken(rawAccessToken); err == nil {
+		identity, err := service.ParseAccessToken(rawAccessToken)
+		if err != nil && service.DPinDesktopSessionAllowed(c.Request) {
+			identity, err = service.ParseDPinDesktopAccessToken(rawAccessToken)
+		}
+		if err == nil {
 			if expectedSID != "" && expectedSID != identity.SessionID {
 				writeAuthSessionError(c, service.ErrLoginSessionMismatch)
 				return

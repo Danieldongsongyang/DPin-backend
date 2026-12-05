@@ -41,8 +41,9 @@ func Distribute() func(c *gin.Context) {
 		}()
 		constraints := service.GetChannelConstraints(c)
 		constraints.AddFilter(taskdto.ChannelFilter{
-			Kind:        taskdto.FilterRequestPath,
-			RequestPath: c.Request.URL.Path,
+			Kind:             taskdto.FilterRequestPath,
+			RequestPath:      c.Request.URL.Path,
+			BelloBuddyScreen: c.GetBool("bello_ai_screen_failover"),
 		})
 		service.AppendTaskPluginIdentityFilter(c, c.GetString("expected_task_plugin_key"))
 		modelRequest, shouldSelectChannel, err := getModelRequest(c)

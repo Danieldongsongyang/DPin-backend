@@ -62,6 +62,7 @@ import {
   SheetHeader,
   SheetTitle,
 } from '@/components/ui/sheet'
+import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import {
   ADMIN_PERMISSION_ACTIONS,
@@ -471,6 +472,31 @@ export function UsersMutateDrawer({
                         </div>
                         <FormDescription>
                           {formatQuota(parseQuotaFromDollars(field.value || 0))}
+                        </FormDescription>
+                        <FormMessage />
+                      </FormItem>
+                    )}
+                  />
+
+                  <FormField
+                    control={form.control}
+                    name='resume_upload_enabled'
+                    render={({ field }) => (
+                      <FormItem>
+                        <FormLabel>
+                          {t('Allow resume uploads to DPin')}
+                        </FormLabel>
+                        <FormControl>
+                          <Switch
+                            checked={field.value === true}
+                            onCheckedChange={field.onChange}
+                            disabled={isSubmitting}
+                          />
+                        </FormControl>
+                        <FormDescription>
+                          {t(
+                            'Disabled by default. When disabled, attachments are accepted on the recruitment platform without downloading PDFs or uploading to DPin and Feishu.'
+                          )}
                         </FormDescription>
                         <FormMessage />
                       </FormItem>

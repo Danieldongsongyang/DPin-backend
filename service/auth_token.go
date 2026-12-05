@@ -22,6 +22,7 @@ const (
 	LoginSessionTTL       = 30 * 24 * time.Hour
 	RefreshReplayWindow   = 30 * time.Second
 	accessTokenUse        = "access"
+	dpinDesktopTokenUse   = "dpin_desktop"
 	securityProofTokenUse = "security_proof"
 	authTokenIssuer       = "new-api"
 	authTokenAudience     = "new-api-dashboard"
@@ -58,13 +59,19 @@ func authSigningKey(purpose string) []byte {
 }
 
 func IssueAccessToken(identity AuthIdentity) (string, int64, error) {
+	now := time.Now()
+	return issueAccessToken(identity, accessTokenUse, now, now.Add(AccessTokenTTL))
+}
+
+func issueAccessToken(identity AuthIdentity, use string, now, expiresAt time.Time) (string, int64, error) {
 	if identity.UserID <= 0 || identity.SessionID == "" || identity.UserAuthVersion <= 0 || identity.SessionVersion <= 0 {
 		return "", 0, ErrAuthTokenInvalid
 	}
-	now := time.Now()
-	expiresAt := now.Add(AccessTokenTTL)
+	if !expiresAt.After(now) {
+		return "", 0, ErrLoginSessionRevoked
+	}
 	claims := authClaims{
-		TokenUse:        accessTokenUse,
+		TokenUse:        use,
 		SessionID:       identity.SessionID,
 		UserAuthVersion: identity.UserAuthVersion,
 		SessionVersion:  identity.SessionVersion,
@@ -78,12 +85,20 @@ func IssueAccessToken(identity AuthIdentity) (string, int64, error) {
 			ID:        uuid.NewString(),
 		},
 	}
-	signed, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(authSigningKey(accessTokenUse))
+	signed, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(authSigningKey(use))
 	return signed, expiresAt.Unix(), err
 }
 
 func ParseAccessToken(raw string) (AuthIdentity, error) {
-	claims, err := parseAuthClaims(raw, accessTokenUse, authSigningKey(accessTokenUse))
+	return parseAccessToken(raw, accessTokenUse)
+}
+
+func ParseDPinDesktopAccessToken(raw string) (AuthIdentity, error) {
+	return parseAccessToken(raw, dpinDesktopTokenUse)
+}
+
+func parseAccessToken(raw, use string) (AuthIdentity, error) {
+	claims, err := parseAuthClaims(raw, use, authSigningKey(use))
 	if err != nil {
 		return AuthIdentity{}, err
 	}
@@ -105,6 +120,11 @@ func ParseAccessToken(raw string) (AuthIdentity, error) {
 // or requested purpose is invalid, so it can never fall through to PAT or
 // relay-token authentication.
 func ParseDashboardAccessToken(raw string) (identity AuthIdentity, internal bool, err error) {
+	return ParseRequestAccessToken(raw, false)
+}
+
+// ParseRequestAccessToken accepts desktop credentials only for explicitly opted-in routes.
+func ParseRequestAccessToken(raw string, allowDPinDesktop bool) (identity AuthIdentity, internal bool, err error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return AuthIdentity{}, false, nil
@@ -115,9 +135,16 @@ func ParseDashboardAccessToken(raw string) (identity AuthIdentity, internal bool
 		return AuthIdentity{}, false, nil
 	}
 	audienceMatches := slices.Contains(claims.Audience, authTokenAudience)
-	knownTokenUse := claims.TokenUse == accessTokenUse || claims.TokenUse == securityProofTokenUse
+	knownTokenUse := claims.TokenUse == accessTokenUse || claims.TokenUse == securityProofTokenUse || claims.TokenUse == dpinDesktopTokenUse
 	if claims.Issuer != authTokenIssuer || !audienceMatches || !knownTokenUse {
 		return AuthIdentity{}, false, nil
+	}
+	if claims.TokenUse == dpinDesktopTokenUse {
+		if !allowDPinDesktop {
+			return AuthIdentity{}, true, ErrAuthTokenInvalid
+		}
+		identity, err = ParseDPinDesktopAccessToken(raw)
+		return identity, true, err
 	}
 	identity, err = ParseAccessToken(raw)
 	return identity, true, err

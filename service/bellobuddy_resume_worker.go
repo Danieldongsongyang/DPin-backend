@@ -19,6 +19,14 @@ import (
 
 func resumeUnknown(code string) error { return &FeishuArchiveFailure{Code: code} }
 
+func (engine *BelloBuddyResumeEngine) requireUpload(task *model.BelloBuddyResumeArchive) error {
+	var scope model.BelloBuddyResumeScope
+	if err := engine.DB.Select("user_id").First(&scope, task.ScopeID).Error; err != nil {
+		return err
+	}
+	return RequireBelloBuddyResumeUpload(engine.DB, scope.UserID)
+}
+
 func (engine *BelloBuddyResumeEngine) advance(ctx context.Context, task *model.BelloBuddyResumeArchive, stage string, values map[string]any) error {
 	if err := engine.guardLease(ctx, task.ID); err != nil {
 		return err
@@ -42,6 +50,9 @@ func (engine *BelloBuddyResumeEngine) write(ctx context.Context, task *model.Bel
 	}
 	if task.AttemptID != "" {
 		return engine.readReceipt(task.AttemptID)
+	}
+	if err := engine.requireUpload(task); err != nil {
+		return nil, err
 	}
 	attempt := model.BelloBuddyResumeAttempt{ID: uuid.NewString(), ArchiveID: task.ID, Operation: operation, State: "started", StartedAt: time.Now().Unix()}
 	err := engine.DB.Transaction(func(tx *gorm.DB) error {
@@ -219,6 +230,9 @@ func resumeAttachmentList(record *FeishuArchiveRecord, field string) ([]FeishuAr
 }
 
 func (engine *BelloBuddyResumeEngine) process(ctx context.Context, task *model.BelloBuddyResumeArchive) error {
+	if err := engine.requireUpload(task); err != nil {
+		return err
+	}
 	var scope model.BelloBuddyResumeScope
 	var mapping model.BelloBuddyResumeJobMap
 	if err := engine.DB.First(&scope, task.ScopeID).Error; err != nil {
@@ -355,51 +369,73 @@ func (engine *BelloBuddyResumeEngine) process(ctx context.Context, task *model.B
 	}
 	loc, _ := time.LoadLocation("Asia/Shanghai")
 	fields := map[string]any{target.Fields["archive_key"]: scope.ScopeKey, target.Fields["owner"]: user.Username, target.Fields["account"]: account.DisplayName, target.Fields["account_id"]: account.AccountKey, target.Fields["platform"]: account.Platform, target.Fields["candidate_id"]: scope.CandidateID, target.Fields["job_link"]: []map[string]any{{"id": mapping.RecordID}}, target.Fields["downloaded_at"]: time.UnixMilli(task.DownloadedAt).In(loc).Format("2006-01-02 15:04:05")}
+	identity, err := engine.talentIdentity(&account, &job, user, &mapping, scope.CandidateID, scope.ScopeKey)
+	if err != nil {
+		return err
+	}
+	var record *FeishuArchiveRecord
 	if scope.RecordID == "" {
-		records, err := engine.Backend.Search(ctx, target.TalentTable, target.Fields["archive_key"], scope.ScopeKey)
-		if err != nil {
-			return err
-		}
-		if len(records) > 1 {
-			return resumeUnknown("FEISHU_ARCHIVE_KEY_CONFLICT")
-		}
-		if len(records) == 0 {
-			if task.AttemptID != "" {
-				return resumeUnknown("TALENT_CREATE_RESULT_UNKNOWN")
+		// A confirmed create may have stopped before binding the returned record ID.
+		// Recover only this task's creation receipt; never repeat that external write.
+		if task.AttemptID != "" && task.Stage == "talent_create" {
+			var attempt model.BelloBuddyResumeAttempt
+			if err := engine.DB.First(&attempt, "id = ?", task.AttemptID).Error; err != nil {
+				return err
 			}
-			createFields := make(map[string]any, len(fields)+1)
-			for key, value := range fields {
-				createFields[key] = value
+			if attempt.ArchiveID != task.ID || attempt.Operation != "talent_create" {
+				return resumeUnknown("ARCHIVE_RECEIPT_INVALID")
 			}
-			if task.CandidateName != "" {
-				createFields[target.Fields["name"]] = task.CandidateName
-			}
-			receipt, callErr := engine.write(ctx, task, "talent_create", nil, func() (map[string]any, error) { return engine.Backend.Write(ctx, target.TalentTable, "", createFields) })
-			if callErr == nil {
-				scope.RecordID = resumeCreatedRecordID(receipt)
-			}
-			if scope.RecordID == "" {
-				records, err = engine.Backend.Search(ctx, target.TalentTable, target.Fields["archive_key"], scope.ScopeKey)
+			if attempt.State == "confirmed" || attempt.State == "verified" {
+				receipt, err := engine.readReceipt(task.AttemptID)
 				if err != nil {
 					return err
 				}
-				if len(records) != 1 {
-					if callErr != nil {
-						return callErr
-					}
+				scope.RecordID = resumeCreatedRecordID(receipt)
+				if scope.RecordID == "" {
 					return resumeUnknown("TALENT_CREATE_RESULT_UNKNOWN")
 				}
-				scope.RecordID = records[0].ID
 			}
-		} else {
-			scope.RecordID = records[0].ID
 		}
-		record, err := engine.Backend.Get(ctx, target.TalentTable, scope.RecordID)
+		if scope.RecordID == "" {
+			selected, err := engine.findTalent(ctx, identity, "")
+			if err != nil {
+				return err
+			}
+			if selected == nil {
+				if task.AttemptID != "" {
+					return resumeUnknown("TALENT_CREATE_RESULT_UNKNOWN")
+				}
+				createFields := make(map[string]any, len(fields)+1)
+				for key, value := range fields {
+					createFields[key] = value
+				}
+				if task.CandidateName != "" {
+					createFields[target.Fields["name"]] = task.CandidateName
+				}
+				receipt, callErr := engine.write(ctx, task, "talent_create", nil, func() (map[string]any, error) { return engine.Backend.Write(ctx, target.TalentTable, "", createFields) })
+				if callErr == nil {
+					scope.RecordID = resumeCreatedRecordID(receipt)
+				}
+				if scope.RecordID == "" {
+					selected, err = engine.findTalent(ctx, identity, "")
+					if err != nil {
+						return err
+					}
+					if selected == nil {
+						if callErr != nil {
+							return callErr
+						}
+						return resumeUnknown("TALENT_CREATE_RESULT_UNKNOWN")
+					}
+					scope.RecordID = selected.ID
+				}
+			} else {
+				scope.RecordID = selected.ID
+			}
+		}
+		record, err = engine.confirmTalentRecord(ctx, task, identity, scope.RecordID)
 		if err != nil {
 			return err
-		}
-		if !resumeFieldsMatch(record, fields) {
-			return resumeUnknown("TALENT_RECORD_EVIDENCE_CONFLICT")
 		}
 		if err := engine.DB.Model(&scope).Update("record_id", scope.RecordID).Error; err != nil {
 			return err
@@ -413,13 +449,20 @@ func (engine *BelloBuddyResumeEngine) process(ctx context.Context, task *model.B
 			return err
 		}
 	}
-	record, err := engine.Backend.Get(ctx, target.TalentTable, scope.RecordID)
-	if err != nil {
-		return err
+	if record == nil {
+		record, err = engine.findTalent(ctx, identity, scope.RecordID)
+		if err != nil {
+			return err
+		}
 	}
-	identityFields := map[string]any{target.Fields["archive_key"]: scope.ScopeKey, target.Fields["candidate_id"]: scope.CandidateID, target.Fields["job_link"]: fields[target.Fields["job_link"]]}
-	if !resumeFieldsMatch(record, identityFields) {
-		return resumeUnknown("TALENT_RECORD_CHANGED")
+	// 复用旧槽位人才行时保留原归档键与账号证据，不能改成这次客户端的键。
+	fields[target.Fields["archive_key"]] = record.Fields[target.Fields["archive_key"]]
+	fields[target.Fields["account_id"]] = record.Fields[target.Fields["account_id"]]
+	scopeIDs := []int{scope.ID}
+	for _, alias := range identity.scopes {
+		if alias.RecordID == scope.RecordID && !slices.Contains(scopeIDs, alias.ID) {
+			scopeIDs = append(scopeIDs, alias.ID)
+		}
 	}
 	if task.Stage == "talent_ready" || task.Stage == "metadata_update" {
 		if task.CandidateName != "" && (record.Fields[target.Fields["name"]] == nil || record.Fields[target.Fields["name"]] == "") {
@@ -463,6 +506,22 @@ func (engine *BelloBuddyResumeEngine) process(ctx context.Context, task *model.B
 		for _, item := range attachments {
 			if item.Name == task.StorageName && (item.Size == 0 || item.Size == task.Size) {
 				matches = append(matches, item)
+			}
+		}
+		if len(matches) == 0 && task.AttemptID == "" {
+			// 另一个客户端归档过的同一文件有不同 UUID 文件名，须在上传前按内容复用。
+			for _, item := range attachments {
+				if item.Size != 0 && item.Size != task.Size {
+					continue
+				}
+				hash, err := engine.Backend.DownloadHash(ctx, scope.RecordID, item.Token)
+				if err != nil {
+					return err
+				}
+				if hash == task.SHA256 {
+					matches = append(matches, item)
+					break
+				}
 			}
 		}
 		if len(matches) == 0 {
@@ -517,7 +576,7 @@ func (engine *BelloBuddyResumeEngine) process(ctx context.Context, task *model.B
 		}
 	}
 	var older []model.BelloBuddyResumeArchive
-	if err := engine.DB.Where("scope_id = ? AND id < ? AND file_token <> ?", scope.ID, task.ID, "").Find(&older).Error; err != nil {
+	if err := engine.DB.Where("scope_id IN ? AND id < ? AND file_token <> ?", scopeIDs, task.ID, "").Find(&older).Error; err != nil {
 		return err
 	}
 	if task.Stage == "attachment_ready" || task.Stage == "attachment_remove" {
@@ -539,7 +598,9 @@ func (engine *BelloBuddyResumeEngine) process(ctx context.Context, task *model.B
 		remove := []string{}
 		for _, old := range older {
 			if old.FileToken != task.FileToken && slices.Contains(present, old.FileToken) {
-				remove = append(remove, old.FileToken)
+				if !slices.Contains(remove, old.FileToken) {
+					remove = append(remove, old.FileToken)
+				}
 			}
 		}
 		if len(remove) > 0 {
@@ -609,7 +670,7 @@ func (engine *BelloBuddyResumeEngine) process(ctx context.Context, task *model.B
 				return resumeUnknown("ARCHIVE_TIME_VERIFY_FAILED")
 			}
 		}
-		if !resumeFieldsMatch(record, identityFields) {
+		if !identity.matches(record, target) {
 			return resumeUnknown("TALENT_RECORD_CHANGED")
 		}
 		if err := engine.confirmAttempt(task); err != nil {
@@ -622,7 +683,7 @@ func (engine *BelloBuddyResumeEngine) process(ctx context.Context, task *model.B
 			if err := tx.Model(task).Updates(map[string]any{"state": "archived", "stage": "completed", "completed_at": time.Now().Unix(), "attempt_id": "", "error_code": "", "updated_at": time.Now().Unix()}).Error; err != nil {
 				return err
 			}
-			return tx.Model(&model.BelloBuddyResumeArchive{}).Where("scope_id = ? AND id < ? AND state = ?", scope.ID, task.ID, "archived").Update("state", "superseded").Error
+			return tx.Model(&model.BelloBuddyResumeArchive{}).Where("scope_id IN ? AND id < ? AND state = ?", scopeIDs, task.ID, "archived").Update("state", "superseded").Error
 		})
 	}
 	return fmt.Errorf("unsupported resume stage %s", task.Stage)

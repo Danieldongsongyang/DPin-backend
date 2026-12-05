@@ -32,7 +32,7 @@ func registerBelloBuddyReleaseAdminRoutes(admin *gin.RouterGroup) {
 // their raw bytes and have a separate concurrency limit, not AI/business quotas.
 func SetBelloBuddyReleaseRouter(router *gin.Engine) {
 	updates := router.Group("/desktop-updates/bellobuddy")
-	updates.Use(middleware.RouteTag("desktop_updates"), middleware.DisableCache(), middleware.UserAuth(), middleware.BelloBuddySessionRequired())
+	updates.Use(middleware.RouteTag("desktop_updates"), middleware.DisableCache(), middleware.DPinUserAuth(), middleware.BelloBuddySessionRequired())
 	updates.GET("/stable/win32/x64/status", controller.GetBelloBuddyUpdateStatus)
 	updates.GET("/stable/win32/x64/latest.yml", controller.GetBelloBuddyUpdateFeed)
 	updates.GET("/releases/:id/win32/x64/status", controller.GetBelloBuddyFixedUpdateStatus)

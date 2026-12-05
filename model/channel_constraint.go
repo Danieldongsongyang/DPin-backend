@@ -3,6 +3,7 @@ package model
 import (
 	"slices"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 )
@@ -91,13 +92,16 @@ func candidatePassesKindFilters(ch *Channel, exists bool, modelName string, kind
 func channelMatchesFilter(ch *Channel, modelName string, filter dto.ChannelFilter) bool {
 	switch filter.Kind {
 	case dto.FilterChannelType:
+		if filter.BelloBuddyScreen {
+			return ch.SupportsBelloBuddyScreen(modelName)
+		}
 		return filter.ChannelType > 0 && ch.Type == filter.ChannelType
 	case dto.FilterRequestPath:
 		if filter.RequestPath == "" {
 			return true
 		}
 		if ch.Type == constant.ChannelTypeTypeSafe {
-			return filter.RequestPath == "/v1/systemone"
+			return filter.RequestPath == "/v1/systemone" || filter.BelloBuddyScreen && filter.RequestPath == "/v1/chat/completions" && ch.SupportsBelloBuddyScreen(modelName)
 		}
 		if ch.Type == constant.ChannelTypeMaxKB {
 			return filter.RequestPath == "/v1/chat/completions"
@@ -136,4 +140,16 @@ func channelMatchesFilter(ch *Channel, modelName string, filter dto.ChannelFilte
 	default:
 		return true
 	}
+}
+
+// 仅显式配置的 JEV 映射可用于产品筛选；普通 OpenAI 路由仍不接纳原生 JEV 协议。
+func (ch *Channel) SupportsBelloBuddyScreen(modelName string) bool {
+	if ch.Type == constant.ChannelTypeOpenAI {
+		return true
+	}
+	if ch.Type != constant.ChannelTypeTypeSafe || modelName == "" {
+		return false
+	}
+	var mapping map[string]string
+	return common.UnmarshalJsonStr(ch.GetModelMapping(), &mapping) == nil && mapping[modelName] == "jev-latest"
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -15,6 +16,27 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/sjson"
 )
+
+// 已鉴权的产品筛选沿用原生 JEV 中继和结算；恢复请求使通用重试状态不被协议转换污染。
+func BelloBuddyTypeSafeScreenHelper(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIError {
+	raw, ok := common.GetContextKeyType[common.RawMessage](c, "bello_ai_screen_request")
+	if !ok || !c.GetBool("bello_ai_screen_failover") {
+		return types.NewError(errors.New("missing authenticated screening context"), types.ErrorCodeInvalidRequest, types.ErrOptionWithSkipRetry())
+	}
+	body, err := service.BuildBelloBuddyJevScreenRequest(raw)
+	if err != nil {
+		return types.NewError(err, types.ErrorCodeInvalidRequest, types.ErrOptionWithSkipRetry())
+	}
+	var request dto.TypeSafeRequest
+	if err := common.Unmarshal(body, &request); err != nil {
+		return types.NewError(err, types.ErrorCodeInvalidRequest, types.ErrOptionWithSkipRetry())
+	}
+	request.RawBody = body
+	originalRequest, originalFormat := info.Request, info.RelayFormat
+	info.Request, info.RelayFormat = &request, types.RelayFormatTypeSafe
+	defer func() { info.Request, info.RelayFormat = originalRequest, originalFormat }()
+	return TypeSafeHelper(c, info)
+}
 
 func TypeSafeHelper(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIError {
 	info.InitChannelMeta(c)

@@ -1,8 +1,13 @@
 {
+  "Allow resume uploads to DPin": "Allow resume uploads to DPin",
+  "Disabled by default. When disabled, attachments are accepted on the recruitment platform without downloading PDFs or uploading to DPin and Feishu.": "Disabled by default. When disabled, attachments are accepted on the recruitment platform without downloading PDFs or uploading to DPin and Feishu.",
   "translation": {
     "360": "360",
     "1000": "1000",
     "10000": "10000",
+    "Delete plan": "Delete plan",
+    "Delete plan {{name}}? Plans referenced by jobs or communication plans must be unbound first. History is retained.": "Delete plan {{name}}? Plans referenced by jobs or communication plans must be unbound first. History is retained.",
+    "Delete result is unconfirmed. Refresh the list before trying again.": "Delete result is unconfirmed. Refresh the list before trying again.",
     "_copy": "_copy",
     "，": ", ",
     ", and": ", and",
@@ -2680,7 +2685,7 @@
     "footer.columns.related.links.oneApi": "One API",
     "footer.columns.related.title": "Related Projects",
     "footer.defaultCopyright": "All rights reserved.",
-    "footer.new\u0061pi.projectAttributionSuffix": "All rights reserved. Designed and developed by the project contributors.",
+    "footer.newapi.projectAttributionSuffix": "All rights reserved. Designed and developed by the project contributors.",
     "For advanced custom channels this applies only to /v1/responses routes without protocol conversion.": "For advanced custom channels this applies only to /v1/responses routes without protocol conversion.",
     "For channels added after May 10, 2025, no need to remove \".\" from model names during deployment": "For channels added after May 10, 2025, no need to remove \".\" from model names during deployment",
     "For private deployments, format: https://fastgpt.run/api/openapi": "For private deployments, format: https://fastgpt.run/api/openapi",
@@ -7002,6 +7007,15 @@
     "Acceptance evidence must be a JSON file no larger than 128 KiB.": "Acceptance evidence must be a JSON file no larger than 128 KiB.",
     "Recover interrupted validation": "Recover interrupted validation",
     "Recovery is available only when validation has been in progress for at least 10 minutes. The server enforces this limit.": "Recovery is available only when validation has been in progress for at least 10 minutes. The server enforces this limit.",
-    "Return this version to draft so its files can be validated again. The server permits recovery only after validation has been in progress for at least 10 minutes.": "Return this version to draft so its files can be validated again. The server permits recovery only after validation has been in progress for at least 10 minutes."
+    "Return this version to draft so its files can be validated again. The server permits recovery only after validation has been in progress for at least 10 minutes.": "Return this version to draft so its files can be validated again. The server permits recovery only after validation has been in progress for at least 10 minutes.",
+    "Make public": "Make public",
+    "Make plan public": "Make plan public",
+    "Publishing...": "Publishing...",
+    "Linked screening plan: {{name}}": "Linked screening plan: {{name}}",
+    "Disabled plans remain disabled after becoming public.": "Disabled plans remain disabled after becoming public.",
+    "Plan changed. Refresh the list before publishing.": "Plan changed. Refresh the list before publishing.",
+    "Public state could not be confirmed. Refresh the list before trying again.": "Public state could not be confirmed. Refresh the list before trying again.",
+    "Publish a public copy of {{name}}? The original private plan and its job bindings stay unchanged. Enabled public copies can be selected by all users and are maintained by administrators.": "Publish a public copy of {{name}}? The original private plan and its job bindings stay unchanged. Enabled public copies can be selected by all users and are maintained by administrators.",
+    "Also publish a public copy of the linked private screening plan": "Also publish a public copy of the linked private screening plan"
   }
 }

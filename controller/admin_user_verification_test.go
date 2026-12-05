@@ -50,6 +50,39 @@ func adminUserRequest(method, path, body, proof string, identity service.AuthIde
 	return response
 }
 
+func TestResumeUploadPolicyRequiresAdministratorAndAppliesToCurrentUser(t *testing.T) {
+	_, identity, target := setupAdminUserTest(t)
+	logConnection, err := model.LOG_DB.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = logConnection.Close() })
+	userIdentity := service.AuthIdentity{UserID: target.Id}
+	body := fmt.Sprintf(`{"id":%d,"username":"managed-user","display_name":"Managed","group":"default","resume_upload_enabled":true}`, target.Id)
+	denied := adminUserRequest(http.MethodPut, "/api/user/", body, "", userIdentity, common.RoleCommonUser, nil, UpdateUser)
+	assert.Contains(t, denied.Body.String(), `"success":false`)
+	require.ErrorIs(t, service.RequireBelloBuddyResumeUpload(model.DB, target.Id), service.ErrBelloBuddyResumeUploadDisabled)
+
+	refused := adminUserRequest(http.MethodPost, "/api/bellobuddy/accounts/a/jobs/j/resume-archives", "not a multipart PDF", "", userIdentity, common.RoleCommonUser, nil, ReceiveBelloBuddyResume)
+	assert.Equal(t, http.StatusForbidden, refused.Code)
+	assert.Contains(t, refused.Body.String(), "RESUME_UPLOAD_DISABLED")
+
+	saved := adminUserRequest(http.MethodPut, "/api/user/", body, "", identity, common.RoleAdminUser, nil, UpdateUser)
+	require.Contains(t, saved.Body.String(), `"success":true`)
+	require.NoError(t, service.RequireBelloBuddyResumeUpload(model.DB, target.Id))
+	params := gin.Params{{Key: "id", Value: fmt.Sprint(target.Id)}}
+	detail := adminUserRequest(http.MethodGet, "/api/user/"+fmt.Sprint(target.Id), "", "", identity, common.RoleAdminUser, params, GetUser)
+	assert.Contains(t, detail.Body.String(), `"resume_upload_enabled":true`)
+
+	// 客户端只取得自己登录用户的设置，查询参数不能改成别人的设置。
+	current := adminUserRequest(http.MethodGet, "/api/bellobuddy/resume-policy?user_id="+fmt.Sprint(target.Id), "", "", identity, common.RoleRootUser, nil, GetBelloBuddyResumePolicy)
+	assert.JSONEq(t, fmt.Sprintf(`{"success":true,"data":{"user_id":%d,"resume_upload_enabled":false}}`, identity.UserID), current.Body.String())
+
+	body = strings.Replace(body, `"resume_upload_enabled":true`, `"resume_upload_enabled":false`, 1)
+	saved = adminUserRequest(http.MethodPut, "/api/user/", body, "", identity, common.RoleAdminUser, nil, UpdateUser)
+	require.Contains(t, saved.Body.String(), `"success":true`)
+	adminUserRequest(http.MethodPut, "/api/user/self", `{"resume_upload_enabled":true}`, "", userIdentity, common.RoleCommonUser, nil, UpdateSelf)
+	require.ErrorIs(t, service.RequireBelloBuddyResumeUpload(model.DB, target.Id), service.ErrBelloBuddyResumeUploadDisabled)
+}
+
 func TestAdminUserRiskOperationsRequireProofBeforeMutation(t *testing.T) {
 	for _, test := range []struct {
 		name, method, path string

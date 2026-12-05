@@ -3,6 +3,7 @@ package controller
 import (
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -28,13 +29,14 @@ func belloReply(c *gin.Context, data any, err error) {
 // 每次 AI 调用仍要执行会话、方案、岗位、内部凭据及额度校验。
 func GetBelloBuddyCapabilities(c *gin.Context) {
 	var resources []struct {
-		Model string
-		Type  int
+		Model        string
+		Type         int
+		ModelMapping *string
 	}
-	err := model.DB.Table("abilities").Select("DISTINCT abilities.model, channels.type").
+	err := model.DB.Table("abilities").Select("DISTINCT abilities.model, channels.type, channels.model_mapping").
 		Joins("JOIN channels ON channels.id = abilities.channel_id").
 		Where(map[string]any{"abilities.group": c.GetString("group"), "abilities.enabled": true, "channels.status": common.ChannelStatusEnabled}).
-		Where("channels.type IN ?", []int{constant.ChannelTypeTypeSafe, constant.ChannelTypeMaxKB}).Order("abilities.model").Scan(&resources).Error
+		Where("channels.type IN ?", []int{constant.ChannelTypeOpenAI, constant.ChannelTypeTypeSafe, constant.ChannelTypeMaxKB}).Order("abilities.model").Scan(&resources).Error
 	if err != nil {
 		belloReply(c, nil, err)
 		return
@@ -42,8 +44,9 @@ func GetBelloBuddyCapabilities(c *gin.Context) {
 	screenModels, replyModels := []string{}, []string{}
 	for _, resource := range resources {
 		switch resource.Type {
-		case constant.ChannelTypeTypeSafe:
-			if resource.Model == service.BelloBuddyScreenModel {
+		case constant.ChannelTypeOpenAI, constant.ChannelTypeTypeSafe:
+			channel := model.Channel{Type: resource.Type, ModelMapping: resource.ModelMapping}
+			if resource.Model == service.BelloBuddyScreenModel && channel.SupportsBelloBuddyScreen(resource.Model) && !slices.Contains(screenModels, resource.Model) {
 				screenModels = append(screenModels, resource.Model)
 			}
 		case constant.ChannelTypeMaxKB:
@@ -71,7 +74,7 @@ func GetBelloBuddyCapabilities(c *gin.Context) {
 		},
 		"features": gin.H{"plan_management": true, "job_configuration": true, "runtime_config": true, "runtime_snapshot": true, "runtime_snapshot_renewal": true},
 		"ai_screen": gin.H{
-			"available": len(screenModels) > 0, "protocol": "typesafe_systemone", "models": screenModels, "code": screenCode,
+			"available": len(screenModels) > 0, "protocol": "dpin_screen_v1", "models": screenModels, "code": screenCode,
 		},
 		"ai_reply": gin.H{
 			"available": len(replyModels) > 0, "protocol": "maxkb_application", "models": replyModels, "code": replyCode,
@@ -396,6 +399,56 @@ func SaveBelloBuddyPlan(c *gin.Context) {
 		}
 		recordManageAuditFor(c, plan.OwnerID, action, map[string]any{"plan_id": plan.ID, "kind": plan.Kind, "visibility": plan.Visibility, "owner_id": plan.OwnerID, "version": plan.Version, "enabled": plan.Enabled, "filter_plan_id": plan.FilterPlanID})
 	}
+}
+
+func GetBelloBuddyPlanPublication(c *gin.Context) {
+	id, ok := belloPlanID(c)
+	if !ok {
+		return
+	}
+	preview, err := service.GetBelloBuddyPlanPublication(c.GetInt("id"), id)
+	belloReply(c, preview, err)
+}
+
+func PublishBelloBuddyPlan(c *gin.Context) {
+	id, ok := belloPlanID(c)
+	if !ok {
+		return
+	}
+	var input service.BelloBuddyPlanPublicationInput
+	if !belloReadBody(c, &input) {
+		return
+	}
+	result, err := service.PublishBelloBuddyAdminPlan(c.GetInt("id"), id, input)
+	belloReply(c, result, err)
+	if err == nil {
+		params := map[string]any{"plan_id": result.Plan.ID, "source_plan_id": id, "kind": result.Plan.Kind, "visibility": result.Plan.Visibility, "previous_owner_id": result.PreviousOwnerID, "source_version": input.ExpectedVersion, "version": result.Plan.Version, "published_at": result.PublishedAt, "published_filter": result.RequiresFilterPublication}
+		if result.LinkedFilter != nil {
+			params["filter_plan_id"], params["filter_version"] = result.LinkedFilter.ID, result.LinkedFilter.Version
+			params["previous_filter_owner_id"] = result.PreviousFilterOwnerID
+		}
+		recordManageAuditFor(c, result.PreviousOwnerID, "bellobuddy.plan.publish", params)
+	}
+}
+
+func DeleteBelloBuddyPlan(c *gin.Context) {
+	id, ok := belloPlanID(c)
+	if !ok {
+		return
+	}
+	var input struct {
+		ExpectedVersion int64 `json:"expected_version"`
+	}
+	if !belloReadBody(c, &input) {
+		return
+	}
+	plan, err := service.DeleteBelloBuddyPlan(c.GetInt("id"), id, input.ExpectedVersion, c.GetBool("bello_public_admin"))
+	if err != nil {
+		belloReply(c, nil, err)
+		return
+	}
+	recordManageAuditFor(c, plan.OwnerID, "bellobuddy.plan.delete", map[string]any{"plan_id": plan.ID, "kind": plan.Kind, "visibility": plan.Visibility, "owner_id": plan.OwnerID, "version": plan.Version})
+	belloReply(c, gin.H{"id": plan.ID, "version": plan.Version, "deleted": true}, nil)
 }
 
 func CopyBelloBuddyPlan(c *gin.Context) {

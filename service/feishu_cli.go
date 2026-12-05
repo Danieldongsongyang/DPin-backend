@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -425,6 +426,39 @@ func (cli *FeishuArchiveCLI) Get(ctx context.Context, table, id string) (*Feishu
 	}
 	if len(records) != 1 || records[0].ID != id {
 		return nil, &FeishuArchiveFailure{Code: "FEISHU_RECORD_MISSING"}
+	}
+	// base/v3 对已删除的 ID 也可能返回一行全 null。空行本身不能证明删除：
+	// 仅在不带视图和过滤条件的完整列表中确认 ID 缺席后，才报告记录不存在。
+	if table == cli.Config.Target.JobTable {
+		empty := true
+		for _, value := range records[0].Fields {
+			if value != nil {
+				empty = false
+				break
+			}
+		}
+		if empty {
+			offset := 0
+			for range 100 {
+				page, err := cli.call(ctx, "+record-list", table, []string{"--field-id", cli.Config.Target.Fields["job_name"], "--limit", "200", "--offset", strconv.Itoa(offset)}, nil)
+				if err != nil {
+					return nil, err
+				}
+				rows, err := decodeFeishuRecords(page)
+				more, valid := page["has_more"].(bool)
+				if err != nil || !valid || more && len(rows) == 0 {
+					return nil, &FeishuArchiveFailure{Code: "FEISHU_RESPONSE_INVALID"}
+				}
+				if slices.ContainsFunc(rows, func(row FeishuArchiveRecord) bool { return row.ID == id }) {
+					return &records[0], nil
+				}
+				if !more {
+					return nil, &FeishuArchiveFailure{Code: "FEISHU_RECORD_MISSING"}
+				}
+				offset += len(rows)
+			}
+			return nil, &FeishuArchiveFailure{Code: "FEISHU_RESPONSE_INVALID"}
+		}
 	}
 	return &records[0], nil
 }

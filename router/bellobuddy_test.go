@@ -36,6 +36,7 @@ import (
 	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/sjson"
 	"gorm.io/driver/mysql"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
@@ -165,7 +166,7 @@ func TestBelloBuddyConfiguration(t *testing.T) {
 			var dialector gorm.Dialector
 			switch dialect {
 			case common.DatabaseTypeSQLite:
-				sqlitePath := filepath.Join(t.TempDir(), "bellobuddy.db")
+				sqlitePath := filepath.Join(t.TempDir(), "bellobuddy.db") + "?_pragma=busy_timeout(30000)&_pragma=journal_mode(WAL)&_txlock=immediate"
 				dialector = sqlite.Open(sqlitePath)
 				oldSQLitePath := common.SQLitePath
 				common.SQLitePath = sqlitePath
@@ -313,7 +314,7 @@ func TestBelloBuddyConfiguration(t *testing.T) {
 				"selection_modes":{"filter":["plan","pass_all","skip_all"],"communication":["plan","jump"]},
 				"limits":{"max_body_bytes":2097152,"max_plan_bytes":61440,"max_jobs":200},
 				"features":{"plan_management":true,"job_configuration":true,"runtime_config":true,"runtime_snapshot":true,"runtime_snapshot_renewal":true},
-				"ai_screen":{"available":false,"protocol":"typesafe_systemone","models":[],"code":"AI_RESOURCE_UNAVAILABLE"},
+				"ai_screen":{"available":false,"protocol":"dpin_screen_v1","models":[],"code":"AI_RESOURCE_UNAVAILABLE"},
 				"ai_reply":{"available":false,"protocol":"maxkb_application","models":[],"code":"AI_RESOURCE_UNAVAILABLE"}
 			}`, string(capabilities))
 			identityOther, _, err := service.ParseDashboardAccessToken(tokens[1])
@@ -397,11 +398,18 @@ func TestBelloBuddyConfiguration(t *testing.T) {
 				}
 				var actual service.BelloBuddyPlanDetail
 				require.NoError(t, common.Unmarshal(request(http.MethodPost, "/plans", tokens[0], input, http.StatusOK), &actual))
-				assert.JSONEq(t, string(raw), string(actual.Content))
+				nameKey := "name"
+				if input.Kind == "communication" {
+					nameKey = "scheme_name"
+				}
+				expectedRaw, err := sjson.SetBytes(raw, nameKey, input.Name+"-bello")
+				require.NoError(t, err)
+				assert.Equal(t, input.Name+"-bello", actual.Name)
+				assert.JSONEq(t, string(expectedRaw), string(actual.Content))
 				var roundtrip service.BelloBuddyPlanDetail
 				require.NoError(t, common.Unmarshal(request(http.MethodGet, fmt.Sprintf("/plans/%d", actual.ID), tokens[0], nil, http.StatusOK), &roundtrip))
-				assert.JSONEq(t, string(raw), string(roundtrip.Content))
-				preservedRaw, err := common.Marshal(common.RawMessage(raw))
+				assert.JSONEq(t, string(expectedRaw), string(roundtrip.Content))
+				preservedRaw, err := common.Marshal(common.RawMessage(expectedRaw))
 				require.NoError(t, err)
 				assert.Equal(t, string(preservedRaw), string(roundtrip.Content), "完整 JSON 原文类型、数组顺序及缺失字段必须保留")
 				if input.Kind == "filter" {
@@ -423,10 +431,12 @@ func TestBelloBuddyConfiguration(t *testing.T) {
 			var private service.BelloBuddyPlanDetail
 			require.NoError(t, common.Unmarshal(request(http.MethodPost, "/plans", tokens[0], filter, http.StatusOK), &private))
 			assert.Equal(t, users[0].Id, private.OwnerID)
-			assert.JSONEq(t, string(filter.Content), string(private.Content))
+			assert.JSONEq(t, strings.Replace(string(filter.Content), `"name":"筛选"`, `"name":"筛选-bello"`, 1), string(private.Content))
 			assert.Contains(t, string(private.Content), `"large":9007199254740993`, "不能通过浮点解析损失兼容整数精度")
 			t.Run("完整正文TEXT边界", func(t *testing.T) {
 				input := filter
+				input.Name = "筛选-bello"
+				input.Content = common.RawMessage(strings.Replace(string(filter.Content), `"name":"筛选"`, `"name":"筛选-bello"`, 1))
 				prefix := strings.TrimSuffix(string(input.Content), "}") + `,"padding":"`
 				input.Content = common.RawMessage(prefix + strings.Repeat("x", service.BelloBuddyMaxPlanBytes-len(prefix)-2) + `"}`)
 				created, err := service.SaveBelloBuddyPlan(users[0].Id, 0, false, input)
@@ -504,6 +514,65 @@ func TestBelloBuddyConfiguration(t *testing.T) {
 			var chat service.BelloBuddyPlanDetail
 			require.NoError(t, common.Unmarshal(request(http.MethodPost, "/plans", tokens[0], communication, http.StatusOK), &chat))
 			request(http.MethodPost, "/admin/plans", tokens[2], communication, http.StatusNotFound)
+			t.Run("新建方案自动追加创建人姓名", func(t *testing.T) {
+				t.Cleanup(func() {
+					require.NoError(t, db.Model(&model.User{}).Where("id = ?", users[0].Id).Update("display_name", users[0].DisplayName).Error)
+				})
+				for _, tc := range []struct {
+					kind, display, name, want string
+				}{
+					{"filter", "张昕宇-海纳二部", "拼多多售后", "拼多多售后-张昕宇"},
+					{"communication", "张昕宇-海纳二部", "拼多多售后", "拼多多售后-张昕宇"},
+					{"filter", "张昕宇-海纳二部", "拼多多售后-张昕宇", "拼多多售后-张昕宇"},
+					{"communication", "李四 - 三部", "拼多多售后", "拼多多售后-李四"},
+					{"filter", "王露", " 拼多多售后 ", "拼多多售后-王露"},
+					{"filter", "", "拼多多售后", "拼多多售后-bello"},
+				} {
+					t.Run(tc.kind+"/"+tc.display+"/"+tc.name, func(t *testing.T) {
+						require.NoError(t, db.Model(&model.User{}).Where("id = ?", users[0].Id).Update("display_name", tc.display).Error)
+						input := filter
+						nameKey := "name"
+						if tc.kind == "communication" {
+							input, nameKey = communication, "scheme_name"
+						}
+						var fields map[string]common.RawMessage
+						require.NoError(t, common.Unmarshal(input.Content, &fields))
+						fields[nameKey], err = common.Marshal(tc.name)
+						require.NoError(t, err)
+						fields["future_large_integer"] = common.RawMessage(`900719925474099312345`)
+						input.Content, err = common.Marshal(fields)
+						require.NoError(t, err)
+						input.Name, input.ExpectedVersion = tc.name, 0
+						var created service.BelloBuddyPlanDetail
+						require.NoError(t, common.Unmarshal(request(http.MethodPost, "/plans", tokens[0], input, http.StatusOK), &created))
+						defer func() { require.NoError(t, db.Unscoped().Delete(&model.BelloBuddyPlan{}, created.ID).Error) }()
+						assert.Equal(t, tc.want, created.Name)
+						var content map[string]common.RawMessage
+						require.NoError(t, common.Unmarshal(created.Content, &content))
+						var storedName string
+						require.NoError(t, common.Unmarshal(content[nameKey], &storedName))
+						assert.Equal(t, tc.want, storedName)
+						assert.Equal(t, `900719925474099312345`, string(content["future_large_integer"]))
+						// Existing records keep their name even if the account's display name changes.
+						require.NoError(t, db.Model(&model.User{}).Where("id = ?", users[0].Id).Update("display_name", "新名字-新部门").Error)
+						input.Name, input.Content, input.ExpectedVersion = created.Name, created.Content, created.Version
+						var updated service.BelloBuddyPlanDetail
+						require.NoError(t, common.Unmarshal(request(http.MethodPut, fmt.Sprintf("/plans/%d", created.ID), tokens[0], input, http.StatusOK), &updated))
+						assert.Equal(t, created.Name, updated.Name)
+						assert.Equal(t, string(created.Content), string(updated.Content))
+					})
+				}
+				require.NoError(t, db.Model(&model.User{}).Where("id = ?", users[0].Id).Update("display_name", "张昕宇-海纳二部").Error)
+				long := filter
+				long.Name = strings.Repeat("名", 128)
+				var fields map[string]common.RawMessage
+				require.NoError(t, common.Unmarshal(long.Content, &fields))
+				fields["name"], err = common.Marshal(long.Name)
+				require.NoError(t, err)
+				long.Content, err = common.Marshal(fields)
+				require.NoError(t, err)
+				request(http.MethodPost, "/plans", tokens[0], long, http.StatusBadRequest)
+			})
 			t.Run("公有方案复制为本人私有并独立修改", func(t *testing.T) {
 				// ASVS v5.0.0-8.2.1/8.2.2/8.3.1：复制和保存均由服务端约束对象及归属。
 				adminFilter := filter
@@ -703,6 +772,149 @@ func TestBelloBuddyConfiguration(t *testing.T) {
 				assert.Contains(t, string(auditJSON), `"owner_id":`+strconv.Itoa(users[0].Id))
 				assert.NotContains(t, string(auditJSON), "compat-secret-value")
 				assert.NotContains(t, string(auditJSON), "content_json")
+			})
+			t.Run("管理员明确公开私有方案", func(t *testing.T) {
+				// ASVS 5.0.0: 8.2.1/8.2.2/8.2.3/8.3.1; same checks on all real databases.
+				privateFilter, err := service.SaveBelloBuddyPlan(users[0].Id, 0, false, filter)
+				require.NoError(t, err)
+				chatInput := communication
+				chatInput.FilterPlanID = privateFilter.ID
+				privateChat, err := service.SaveBelloBuddyPlan(users[0].Id, 0, false, chatInput)
+				require.NoError(t, err)
+				defer func() {
+					require.NoError(t, db.Unscoped().Where("id IN ?", []int{privateChat.ID, privateFilter.ID}).Delete(&model.BelloBuddyPlan{}).Error)
+				}()
+				base := fmt.Sprintf("/admin/plans/%d", privateChat.ID)
+				input := service.BelloBuddyPlanPublicationInput{ExpectedVersion: privateChat.Version, ExpectedFilterVersion: privateFilter.Version}
+				request(http.MethodGet, base+"/publication", "", nil, http.StatusUnauthorized)
+				for _, token := range []string{tokens[0], tokens[3], patRaw} {
+					request(http.MethodGet, base+"/publication", token, nil, http.StatusForbidden)
+					request(http.MethodPost, base+"/publish", token, input, http.StatusForbidden)
+				}
+				var preview service.BelloBuddyPlanPublication
+				raw := request(http.MethodGet, base+"/publication", tokens[2], nil, http.StatusOK)
+				require.NoError(t, common.Unmarshal(raw, &preview))
+				assert.True(t, preview.RequiresFilterPublication)
+				require.NotNil(t, preview.LinkedFilter)
+				assert.Equal(t, privateFilter.ID, preview.LinkedFilter.ID)
+				assert.Equal(t, users[0].Username, preview.Plan.OwnerUsername)
+				assert.NotContains(t, string(raw), "content")
+				request(http.MethodPost, base+"/publish", tokens[2], input, http.StatusBadRequest)
+				input.PublishFilter = true
+				input.ExpectedVersion++
+				request(http.MethodPost, base+"/publish", tokens[2], input, http.StatusConflict)
+				input.ExpectedVersion--
+				input.ExpectedFilterVersion++
+				request(http.MethodPost, base+"/publish", tokens[2], input, http.StatusConflict)
+				input.ExpectedFilterVersion--
+				for _, plan := range []*service.BelloBuddyPlanDetail{privateChat, privateFilter} {
+					var stored model.BelloBuddyPlan
+					require.NoError(t, db.First(&stored, plan.ID).Error)
+					assert.Equal(t, "private", stored.Visibility)
+					assert.Equal(t, plan.Version, stored.Version)
+				}
+				account := model.BelloBuddyAccount{UserID: users[0].Id, AccountKey: "publication-test", AccountHash: model.BelloBuddyIdentityHash("publication-test"), Platform: "boss", Version: 1}
+				require.NoError(t, db.Create(&account).Error)
+				job := model.BelloBuddyJob{AccountID: account.ID, JobID: "publication-job", JobHash: model.BelloBuddyIdentityHash("publication-job"), Online: true, FilterMode: "plan", FilterPlanID: privateFilter.ID, CommunicationMode: "plan", CommunicationID: privateChat.ID, Version: 7}
+				require.NoError(t, db.Create(&job).Error)
+				defer func() {
+					require.NoError(t, db.Delete(&job).Error)
+					require.NoError(t, db.Delete(&account).Error)
+				}()
+				var result service.BelloBuddyPlanPublication
+				require.NoError(t, common.Unmarshal(request(http.MethodPost, base+"/publish", tokens[2], input, http.StatusOK), &result))
+				assert.NotEqual(t, privateChat.ID, result.Plan.ID)
+				assert.NotEqual(t, privateFilter.ID, result.LinkedFilter.ID)
+				assert.Equal(t, privateChat.ID, result.SourcePlanID)
+				assert.Equal(t, result.LinkedFilter.ID, result.Plan.FilterPlanID)
+				defer func() {
+					require.NoError(t, db.Unscoped().Where("id IN ?", []int{result.Plan.ID, result.LinkedFilter.ID}).Delete(&model.BelloBuddyPlan{}).Error)
+				}()
+				assert.Equal(t, users[0].Id, result.PreviousOwnerID)
+				assert.Equal(t, users[0].Id, result.PreviousFilterOwnerID)
+				assert.Positive(t, result.PublishedAt)
+				for _, plan := range []*service.BelloBuddyPlanDetail{privateChat, privateFilter} {
+					var stored model.BelloBuddyPlan
+					require.NoError(t, db.First(&stored, plan.ID).Error)
+					assert.Equal(t, "private", stored.Visibility)
+					assert.Equal(t, plan.OwnerID, stored.OwnerID)
+					assert.Equal(t, plan.Version, stored.Version)
+					assert.Equal(t, string(plan.Content), stored.Content, "原私有方案逐字完整保留")
+					var before, after map[string]common.RawMessage
+					require.NoError(t, common.Unmarshal(plan.Content, &before))
+					require.NoError(t, common.UnmarshalJsonStr(stored.Content, &after))
+					delete(before, "visibility")
+					delete(after, "visibility")
+					assert.Equal(t, before, after, "除公开标记外保留全部原始业务字段和大整数")
+					request(http.MethodGet, fmt.Sprintf("/plans/%d", plan.ID), tokens[1], nil, http.StatusNotFound)
+				}
+				for _, plan := range []*service.BelloBuddyAdminPlan{result.Plan, result.LinkedFilter} {
+					assert.Equal(t, "public", plan.Visibility)
+					assert.Zero(t, plan.OwnerID)
+					assert.EqualValues(t, 1, plan.Version)
+					request(http.MethodGet, fmt.Sprintf("/plans/%d", plan.ID), tokens[1], nil, http.StatusOK)
+				}
+				var sameJob model.BelloBuddyJob
+				require.NoError(t, db.First(&sameJob, job.ID).Error)
+				assert.Equal(t, job, sameJob, "公开不改变职位绑定、配置或版本")
+				var repeated service.BelloBuddyPlanPublication
+				var countBefore, countAfter int64
+				require.NoError(t, db.Model(&model.BelloBuddyPlan{}).Count(&countBefore).Error)
+				require.NoError(t, common.Unmarshal(request(http.MethodPost, base+"/publish", tokens[2], input, http.StatusOK), &repeated))
+				require.NoError(t, db.Model(&model.BelloBuddyPlan{}).Count(&countAfter).Error)
+				assert.Equal(t, result.Plan.ID, repeated.Plan.ID)
+				assert.Equal(t, countBefore, countAfter, "重试不重复生成公有副本")
+				chatInput.ExpectedVersion = privateChat.Version
+				request(http.MethodPut, fmt.Sprintf("/plans/%d", privateChat.ID), tokens[0], chatInput, http.StatusOK)
+				chatInput.ExpectedVersion = 0
+				var audit model.AuditLog
+				require.NoError(t, db.Where("action = ? AND user_id = ?", "bellobuddy.plan.publish", users[2].Id).Order("id DESC").First(&audit).Error)
+				require.NotNil(t, audit.Other.Op)
+				auditJSON, err := common.Marshal(audit.Other)
+				require.NoError(t, err)
+				assert.Contains(t, string(auditJSON), `"previous_owner_id":`+strconv.Itoa(users[0].Id))
+				assert.Contains(t, string(auditJSON), `"published_filter":true`)
+				assert.NotContains(t, string(auditJSON), "content")
+				// A standalone disabled filter stays disabled; no dependency confirmation is needed.
+				disabled := false
+				disabledInput := filter
+				disabledInput.Enabled = &disabled
+				disabledInput.Content = common.RawMessage(strings.Replace(string(filter.Content), `"disabled":false`, `"disabled":true`, 1))
+				standalone, err := service.SaveBelloBuddyPlan(users[0].Id, 0, false, disabledInput)
+				require.NoError(t, err)
+				defer func() { require.NoError(t, db.Unscoped().Delete(&model.BelloBuddyPlan{}, standalone.ID).Error) }()
+				var single service.BelloBuddyPlanPublication
+				require.NoError(t, common.Unmarshal(request(http.MethodPost, fmt.Sprintf("/admin/plans/%d/publish", standalone.ID), tokens[2], service.BelloBuddyPlanPublicationInput{ExpectedVersion: standalone.Version}, http.StatusOK), &single))
+				assert.False(t, single.Plan.Enabled)
+				assert.Equal(t, "public", single.Plan.Visibility)
+				assert.Nil(t, single.LinkedFilter)
+				assert.NotEqual(t, standalone.ID, single.Plan.ID)
+				defer func() { require.NoError(t, db.Unscoped().Delete(&model.BelloBuddyPlan{}, single.Plan.ID).Error) }()
+				// Invalid parent content rolls back the linked filter publication as well.
+				rollbackFilter, err := service.SaveBelloBuddyPlan(users[0].Id, 0, false, filter)
+				require.NoError(t, err)
+				chatInput.FilterPlanID = rollbackFilter.ID
+				rollbackChat, err := service.SaveBelloBuddyPlan(users[0].Id, 0, false, chatInput)
+				require.NoError(t, err)
+				defer func() {
+					require.NoError(t, db.Unscoped().Where("id IN ?", []int{rollbackChat.ID, rollbackFilter.ID}).Delete(&model.BelloBuddyPlan{}).Error)
+				}()
+				var invalidContent map[string]common.RawMessage
+				require.NoError(t, common.Unmarshal(rollbackChat.Content, &invalidContent))
+				invalidContent["disabled"] = common.RawMessage(`true`)
+				invalidJSON, err := common.Marshal(invalidContent)
+				require.NoError(t, err)
+				require.NoError(t, db.Model(&model.BelloBuddyPlan{}).Where("id = ?", rollbackChat.ID).Update("content", string(invalidJSON)).Error)
+				require.NoError(t, db.Model(&model.BelloBuddyPlan{}).Count(&countBefore).Error)
+				request(http.MethodPost, fmt.Sprintf("/admin/plans/%d/publish", rollbackChat.ID), tokens[2], service.BelloBuddyPlanPublicationInput{ExpectedVersion: rollbackChat.Version, ExpectedFilterVersion: rollbackFilter.Version, PublishFilter: true}, http.StatusBadRequest)
+				require.NoError(t, db.Model(&model.BelloBuddyPlan{}).Count(&countAfter).Error)
+				assert.Equal(t, countBefore, countAfter, "主方案验证失败时关联公有副本一起回滚")
+				for _, id := range []int{rollbackChat.ID, rollbackFilter.ID} {
+					var stored model.BelloBuddyPlan
+					require.NoError(t, db.First(&stored, id).Error)
+					assert.Equal(t, "private", stored.Visibility)
+					assert.EqualValues(t, 1, stored.Version)
+				}
 			})
 			syncInput := service.BelloBuddySyncInput{DisplayName: "招聘账号", Jobs: []service.BelloBuddyJobInput{{JobID: "Job", Name: "售后主管", Online: &enabled}, {JobID: "job", Name: "另一个职位", Online: &enabled}}}
 			var synced service.BelloBuddyJobsConfig
@@ -1087,6 +1299,54 @@ func TestBelloBuddyConfiguration(t *testing.T) {
 			assert.EqualValues(t, 3, preservedBinding.Version)
 			preservedBinding.ID = 0
 			assert.Error(t, db.Create(&preservedBinding).Error, "重复迁移保留共享岗位唯一性")
+			t.Run("方案删除权限与历史保留", func(t *testing.T) {
+				input := service.BelloBuddyPlanInput{Kind: "filter", Name: "删除权限回归", Enabled: &enabled, SchemaVersion: 1, Content: common.RawMessage(`{"id":"delete-access-test","name":"删除权限回归","schema_defs":["FilterDef"],"any_fails":[],"any_passes":[]}`)}
+				own, err := service.SaveBelloBuddyPlan(users[0].Id, 0, false, input)
+				require.NoError(t, err)
+				path := fmt.Sprintf("/plans/%d", own.ID)
+				adminPath := "/admin" + path
+				payload := map[string]any{"expected_version": own.Version, "owner_id": users[1].Id}
+				request(http.MethodDelete, path, "", payload, http.StatusUnauthorized)
+				request(http.MethodDelete, path, patRaw, payload, http.StatusForbidden)
+				request(http.MethodDelete, path, tokens[1], payload, http.StatusNotFound)
+				request(http.MethodDelete, adminPath, tokens[0], payload, http.StatusForbidden)
+				request(http.MethodDelete, adminPath, tokens[3], payload, http.StatusForbidden)
+				request(http.MethodDelete, path, tokens[0], map[string]any{"expected_version": 0}, http.StatusBadRequest)
+				request(http.MethodDelete, path, tokens[0], map[string]any{"expected_version": own.Version + 1}, http.StatusConflict)
+				request(http.MethodDelete, path, tokens[0], payload, http.StatusOK)
+				request(http.MethodGet, path, tokens[0], nil, http.StatusNotFound)
+				request(http.MethodGet, adminPath, tokens[2], nil, http.StatusNotFound)
+				input.ExpectedVersion = own.Version
+				request(http.MethodPut, path, tokens[0], input, http.StatusNotFound)
+				var historical model.BelloBuddyPlan
+				require.NoError(t, db.Unscoped().First(&historical, own.ID).Error)
+				assert.True(t, historical.DeletedAt.Valid)
+				var audit model.AuditLog
+				require.NoError(t, db.Where("action = ? AND user_id = ?", "bellobuddy.plan.delete", users[0].Id).Last(&audit).Error)
+				assert.Contains(t, audit.Content, "bellobuddy.plan.delete")
+				input.ExpectedVersion = 0
+				for _, public := range []bool{false, true} {
+					other, err := service.SaveBelloBuddyPlan(users[1].Id, 0, public, input)
+					require.NoError(t, err)
+					request(http.MethodDelete, fmt.Sprintf("/plans/%d", other.ID), tokens[0], map[string]any{"expected_version": other.Version}, http.StatusNotFound)
+					request(http.MethodDelete, fmt.Sprintf("/admin/plans/%d", other.ID), tokens[2], map[string]any{"expected_version": other.Version}, http.StatusOK)
+				}
+				// Replaying the original source import must not resurrect a deleted plan.
+				var filterSource service.BelloBuddyPlanImportItem
+				for _, item := range importInput.Plans {
+					if item.Kind == "filter" {
+						filterSource = item
+						break
+					}
+				}
+				source := service.BelloBuddyPlanImportInput{Namespace: "delete-replay", Plans: []service.BelloBuddyPlanImportItem{filterSource}}
+				var imported []service.BelloBuddyPlanImportResult
+				require.NoError(t, common.Unmarshal(request(http.MethodPost, "/admin/plans/import", tokens[2], source, http.StatusOK), &imported))
+				require.Len(t, imported, 1)
+				request(http.MethodDelete, fmt.Sprintf("/admin/plans/%d", imported[0].PlanID), tokens[2], map[string]any{"expected_version": imported[0].Version}, http.StatusOK)
+				request(http.MethodPost, "/admin/plans/import", tokens[2], source, http.StatusNotFound)
+				request(http.MethodGet, fmt.Sprintf("/plans/%d", imported[0].PlanID), tokens[0], nil, http.StatusNotFound)
+			})
 			t.Run("用户态AI桥接", func(t *testing.T) {
 				runBelloBuddyAIBridge(t, db, engine, users, tokens)
 			})
@@ -1225,13 +1485,14 @@ func runBelloBuddyElectronAuthSpike(t *testing.T, db *gorm.DB, userID int) {
 // 通过实际路由、原生中继和真实数据库保护授权、会话作用域及扣费/退款契约。
 func runBelloBuddyAIBridge(t *testing.T, db *gorm.DB, engine *gin.Engine, users []model.User, sessions []string) {
 	t.Helper()
+	service.InitTokenEncoders()
 	oldCount, oldTrust := constant.CountToken, operation_setting.GetQuotaSetting().TrustQuotaUSD
 	constant.CountToken, operation_setting.GetQuotaSetting().TrustQuotaUSD = true, 0
 	oldMemory, oldBatch, oldRetry := common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.RetryTimes
 	oldRatio, oldCompletion := ratio_setting.ModelRatio2JSONString(), ratio_setting.CompletionRatio2JSONString()
 	common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.RetryTimes = false, false, 2
-	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"jev-latest":1,"bello-test-bot":1}`))
-	require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(`{"jev-latest":1,"bello-test-bot":1}`))
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"gpt-6-luna":1,"bello-test-bot":1}`))
+	require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(`{"gpt-6-luna":1,"bello-test-bot":1}`))
 	t.Cleanup(func() {
 		constant.CountToken, operation_setting.GetQuotaSetting().TrustQuotaUSD = oldCount, oldTrust
 		common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.RetryTimes = oldMemory, oldBatch, oldRetry
@@ -1260,7 +1521,7 @@ func runBelloBuddyAIBridge(t *testing.T, db *gorm.DB, engine *gin.Engine, users 
 	var calls atomic.Int32
 	var behavior atomic.Int32
 	var reservationBefore atomic.Int64
-	received := make(chan common.RawMessage, 16)
+	received := make(chan common.RawMessage, 32)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		body, err := io.ReadAll(r.Body)
@@ -1282,8 +1543,27 @@ func runBelloBuddyAIBridge(t *testing.T, db *gorm.DB, engine *gin.Engine, users 
 			_, _ = io.WriteString(w, `{"error":{"message":"test-upstream-secret","code":"upstream_denied"}}`)
 			return
 		}
-		if r.URL.Path == "/v1/systemone" {
-			_, _ = io.WriteString(w, `{"answers":{"screen":"pass"},"usage":{"input_tokens":12,"output_tokens":3}}`)
+		if status := behavior.Load(); status >= 100 {
+			w.WriteHeader(int(status))
+			_, _ = io.WriteString(w, `{"error":{"message":"synthetic provider failure","code":"provider_unavailable"}}`)
+			return
+		}
+		if behavior.Load() == 8 {
+			<-r.Context().Done()
+			return
+		}
+		if r.URL.Path == "/v1/chat/completions" {
+			content, finish := `{"answers":{"screen":"pass"}}`, "stop"
+			if behavior.Load() == 6 {
+				content = `{"answers":{"screen":"reject"}}`
+			}
+			if behavior.Load() == 4 {
+				content = `{"answers":{"screen":"not-an-allowed-choice"}}`
+			}
+			if behavior.Load() == 5 {
+				finish = "length"
+			}
+			_, _ = fmt.Fprintf(w, `{"model":"gpt-6-luna","choices":[{"index":0,"message":{"role":"assistant","content":%q},"finish_reason":%q}],"usage":{"prompt_tokens":12,"completion_tokens":3,"total_tokens":15}}`, content, finish)
 			return
 		}
 		assert.Equal(t, "/chat/api/"+appID+"/chat/completions", r.URL.Path)
@@ -1298,13 +1578,13 @@ func runBelloBuddyAIBridge(t *testing.T, db *gorm.DB, engine *gin.Engine, users 
 	}))
 	t.Cleanup(upstream.Close)
 	base, mapping := upstream.URL, `{"bello-test-bot":"`+appID+`"}`
-	screen := model.Channel{Type: constant.ChannelTypeTypeSafe, Key: "test-upstream-secret", Status: common.ChannelStatusEnabled, Name: "AI测试筛选", Models: service.BelloBuddyScreenModel, Group: "default", BaseURL: &base}
+	screen := model.Channel{Type: constant.ChannelTypeOpenAI, Key: "test-upstream-secret", Status: common.ChannelStatusEnabled, Name: "AI测试筛选", Models: service.BelloBuddyScreenModel, Group: "default", BaseURL: &base}
 	reply := model.Channel{Type: constant.ChannelTypeMaxKB, Key: "test-upstream-secret", Status: common.ChannelStatusEnabled, Name: "AI测试岗位机器人", Models: "bello-test-bot", Group: "default", BaseURL: &base, ModelMapping: &mapping}
 	for _, channel := range []*model.Channel{&screen, &reply} {
 		require.NoError(t, db.Create(channel).Error)
 		require.NoError(t, db.Create(&model.Ability{Group: "default", Model: channel.Models, ChannelId: channel.Id, Enabled: true}).Error)
 	}
-	wrong := model.Channel{Type: constant.ChannelTypeOpenAI, Key: "wrong-key", Status: common.ChannelStatusEnabled, Name: "错误协议测试", Models: service.BelloBuddyScreenModel, Group: "default", BaseURL: &base}
+	wrong := model.Channel{Type: constant.ChannelTypeTypeSafe, Key: "wrong-key", Status: common.ChannelStatusEnabled, Name: "错误协议测试", Models: service.BelloBuddyScreenModel, Group: "default", BaseURL: &base}
 	require.NoError(t, db.Create(&wrong).Error)
 	require.NoError(t, db.Create(&model.Ability{Group: "default", Model: wrong.Models, ChannelId: wrong.Id, Enabled: true, Priority: common.GetPointer(int64(1000))}).Error)
 	filter := model.BelloBuddyPlan{Kind: "filter", Name: "AI桥接测试", Visibility: "public", Enabled: true, Content: `{"enable_ai_screening":true}`, SchemaVersion: 1, Version: 1}
@@ -1338,7 +1618,7 @@ func runBelloBuddyAIBridge(t *testing.T, db *gorm.DB, engine *gin.Engine, users 
 		assert.NotContains(t, w.Body.String(), chatID)
 		return common.RawMessage(w.Body.Bytes())
 	}
-	// 能力列表按真实用户组与渠道协议计算，不能把 OpenAI 渠道当作 JEV。
+	// 能力列表按真实用户组与渠道协议计算，旧 JEV 渠道不能提供 GPT 精筛。
 	capRequest := httptest.NewRequest(http.MethodGet, "/api/bellobuddy/capabilities", nil)
 	capRequest.Header.Set("Authorization", "Bearer "+sessions[0])
 	capResponse := httptest.NewRecorder()
@@ -1373,8 +1653,14 @@ func runBelloBuddyAIBridge(t *testing.T, db *gorm.DB, engine *gin.Engine, users 
 	require.Len(t, received, 1)
 	forwarded := <-received
 	assert.Contains(t, string(forwarded), "9007199254740993")
-	assert.Contains(t, string(forwarded), `"future":{"zero":0}`)
-	assert.Contains(t, string(forwarded), `"model":"jev-latest"`)
+	var gptRequest struct {
+		Model    string
+		Messages []struct{ Role, Content string }
+	}
+	require.NoError(t, common.Unmarshal(forwarded, &gptRequest))
+	require.Len(t, gptRequest.Messages, 2)
+	assert.Equal(t, service.BelloBuddyScreenModel, gptRequest.Model)
+	assert.Contains(t, gptRequest.Messages[1].Content, `"future":{"zero":0}`)
 	var owner model.User
 	require.NoError(t, db.First(&owner, users[0].Id).Error)
 	assert.Equal(t, 999985, owner.Quota)
@@ -1512,7 +1798,7 @@ func runBelloBuddyAIBridge(t *testing.T, db *gorm.DB, engine *gin.Engine, users 
 	require.NoError(t, db.Model(&model.Ability{}).Where("channel_id = ?", reply.Id).Update("enabled", false).Error)
 	invoke("reply", sessions[0], input, 403, nil)
 	require.NoError(t, db.Model(&model.Ability{}).Where("channel_id = ?", reply.Id).Update("enabled", true).Error)
-	require.NoError(t, db.Model(internal).Updates(map[string]any{"model_limits_enabled": true, "model_limits": "jev-latest"}).Error)
+	require.NoError(t, db.Model(internal).Updates(map[string]any{"model_limits_enabled": true, "model_limits": service.BelloBuddyScreenModel}).Error)
 	invoke("reply", sessions[0], input, 403, nil)
 	require.NoError(t, db.Model(internal).Update("model_limits_enabled", false).Error)
 	// 上游可能已处理的失败不重试；缺少真实用量不透出建议文本，原生预扣全部退款。
@@ -1578,11 +1864,163 @@ func runBelloBuddyAIBridge(t *testing.T, db *gorm.DB, engine *gin.Engine, users 
 	assert.Zero(t, logs[3].Quota)
 	assert.Contains(t, logs[3].Content, "上游实际用量为零")
 	assert.NotContains(t, logs[3].Content, "上游没有返回计费信息")
+	// GPT HTTP 成功仍需完整且符合当前方案的分类，不允许异常答案放行。
+	for _, mode := range []int32{4, 5} {
+		require.NoError(t, db.First(&owner, users[0].Id).Error)
+		reservationBefore.Store(int64(owner.Quota))
+		behavior.Store(mode)
+		screenInput := input
+		screenInput.Input, screenInput.ConversationRef = "", ""
+		screenInput.Request = common.RawMessage(`{"state":"synthetic record","questions":{"screen":{"type":"choice","instructions":"按方案筛选","criteria":{"pass":"符合","reject":"不符"}}}}`)
+		failed := invoke("screen", sessions[0], screenInput, 502, nil)
+		<-received
+		assert.Contains(t, string(failed), `"code":"AI_UPSTREAM_RESPONSE_INVALID"`)
+		assert.NotContains(t, string(failed), `"screen":"pass"`)
+	}
+	behavior.Store(0)
 	t.Run("固定运行快照与续期", func(t *testing.T) {
 		runBelloBuddyRuntimeSnapshot(t, db, engine, users, sessions, filter, communication, binding, reply, received)
 	})
 	t.Run("筛选指引优化", func(t *testing.T) {
 		runBelloBuddyGuidanceOptimization(t, db, engine, sessions[0])
+	})
+	t.Run("GPT故障转JEV备用", func(t *testing.T) {
+		var backupCalls, backupMode atomic.Int32
+		backupServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			backupCalls.Add(1)
+			assert.Equal(t, "/v1/systemone", r.URL.Path)
+			assert.Equal(t, "Bearer test-jev-secret", r.Header.Get("Authorization"))
+			var body map[string]common.RawMessage
+			if !assert.NoError(t, common.DecodeJson(r.Body, &body)) {
+				w.WriteHeader(400)
+				return
+			}
+			assert.JSONEq(t, `"jev-latest"`, string(body["model"]))
+			assert.NotContains(t, body, "answers", "客户端答案不能作为上游预置答案")
+			assert.Contains(t, body, "state")
+			assert.Contains(t, body, "questions")
+			w.Header().Set("Content-Type", "application/json")
+			if backupMode.Load() == 1 {
+				w.WriteHeader(503)
+				_, _ = io.WriteString(w, `{"error":{"message":"synthetic backup failure"}}`)
+				return
+			}
+			choice := "pass"
+			if backupMode.Load() == 2 {
+				choice = "undefined-choice"
+			}
+			_, _ = fmt.Fprintf(w, `{"model":"jev-1.14.0","answers":{"screen":{"type":"choice","choice":%q,"confidence":0.9}},"usage":{"input_tokens":11,"output_tokens":4}}`, choice)
+		}))
+		defer backupServer.Close()
+		backupBase, backupMapping := backupServer.URL, `{"gpt-6-luna":"jev-latest"}`
+		backup := model.Channel{Type: constant.ChannelTypeTypeSafe, Key: "test-jev-secret", Status: common.ChannelStatusEnabled, Name: "JEV备用测试", Models: service.BelloBuddyScreenModel, Group: "default", BaseURL: &backupBase, ModelMapping: &backupMapping, Priority: common.GetPointer(int64(-10))}
+		require.NoError(t, db.Create(&backup).Error)
+		require.NoError(t, backup.AddAbilities(db))
+		defer func() {
+			behavior.Store(0)
+			require.NoError(t, db.Where("channel_id = ?", backup.Id).Delete(&model.Ability{}).Error)
+			require.NoError(t, db.Delete(&backup).Error)
+		}()
+		screenInput := input
+		screenInput.Input, screenInput.ConversationRef = "", ""
+		screenInput.Request = common.RawMessage(`{"state":"synthetic record","questions":{"screen":{"type":"choice","instructions":"按方案筛选","criteria":{"pass":"符合","reject":"不符"}}},"answers":{"screen":"reject"}}`)
+		for _, tc := range []struct {
+			name            string
+			primary, backup int32
+			status          int
+			want            string
+			backupCount     int32
+		}{
+			{"GPT正常优先", 0, 0, 200, `"screen":"pass"`, 0},
+			{"GPT正常淘汰不切换", 6, 0, 200, `"screen":"reject"`, 0},
+			{"GPT限流转备用", 429, 0, 200, `"model":"jev-1.14.0"`, 1},
+			{"GPT故障转备用", 502, 0, 200, `"screen":"pass"`, 1},
+			{"GPT鉴权故障转备用", 401, 0, 200, `"screen":"pass"`, 1},
+			{"GPT余额故障转备用", 402, 0, 200, `"screen":"pass"`, 1},
+			{"GPT请求错误不切换", 400, 0, 502, `"source":"upstream"`, 0},
+			{"两渠道故障不放行", 502, 1, 502, `"source":"upstream"`, 1},
+			{"备用无效答案不放行", 502, 2, 502, `"code":"AI_UPSTREAM_RESPONSE_INVALID"`, 1},
+			{"GPT恢复后优先", 0, 0, 200, `"model":"gpt-6-luna"`, 0},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				require.NoError(t, db.First(&owner, users[0].Id).Error)
+				quota, used := owner.Quota, owner.UsedQuota
+				reservationBefore.Store(int64(quota))
+				beforePrimary, beforeBackup := calls.Load(), backupCalls.Load()
+				behavior.Store(tc.primary)
+				backupMode.Store(tc.backup)
+				result := invoke("screen", sessions[0], screenInput, tc.status, nil)
+				<-received
+				assert.Contains(t, string(result), tc.want)
+				assert.NotContains(t, string(result), "test-jev-secret")
+				assert.Equal(t, beforePrimary+1, calls.Load())
+				assert.Equal(t, beforeBackup+tc.backupCount, backupCalls.Load())
+				if tc.status != 200 {
+					assert.NotContains(t, string(result), `"screen":"pass"`)
+				}
+				if tc.primary == 502 && tc.backup == 1 || tc.primary == 400 {
+					require.Eventually(t, func() bool {
+						return db.First(&owner, users[0].Id).Error == nil && owner.Quota == quota && owner.UsedQuota == used
+					}, 2*time.Second, 10*time.Millisecond, "失败请求完整退款")
+				} else if tc.status == 200 {
+					require.NoError(t, db.First(&owner, users[0].Id).Error)
+					assert.Equal(t, quota-15, owner.Quota, "失败的GPT尝试不重复扣费")
+					assert.Equal(t, used+15, owner.UsedQuota)
+				}
+			})
+		}
+		if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+			t.Run("GPT10秒超时后转备用", func(t *testing.T) {
+				require.NoError(t, db.First(&owner, users[0].Id).Error)
+				reservationBefore.Store(int64(owner.Quota))
+				behavior.Store(8)
+				beforePrimary, beforeBackup := calls.Load(), backupCalls.Load()
+				body, err := common.Marshal(screenInput)
+				require.NoError(t, err)
+				ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+				defer cancel()
+				request := httptest.NewRequest(http.MethodPost, "/api/bellobuddy/ai/screen", strings.NewReader(string(body))).WithContext(ctx)
+				request.Header.Set("Content-Type", "application/json")
+				request.Header.Set("Authorization", "Bearer "+sessions[0])
+				response := httptest.NewRecorder()
+				engine.ServeHTTP(response, request)
+				require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+				require.NoError(t, ctx.Err(), "GPT应在10秒结束等待，让JEV在调用方12秒期限内完成")
+				result := response.Body.String()
+				<-received
+				assert.Contains(t, string(result), `"model":"jev-1.14.0"`)
+				assert.Equal(t, beforePrimary+1, calls.Load())
+				assert.Equal(t, beforeBackup+1, backupCalls.Load())
+			})
+		}
+		behavior.Store(0)
+		// 产品鉴权和余额限制在选择上游前生效，不能借备用渠道绕过。
+		beforePrimary, beforeBackup := calls.Load(), backupCalls.Load()
+		invoke("screen", "local-only", screenInput, 401, nil)
+		require.NoError(t, db.First(&owner, users[0].Id).Error)
+		quota := owner.Quota
+		require.NoError(t, db.Model(&owner).Update("quota", 0).Error)
+		invoke("screen", sessions[0], screenInput, 403, nil)
+		require.NoError(t, db.Model(&owner).Update("quota", quota).Error)
+		assert.Equal(t, beforePrimary, calls.Load())
+		assert.Equal(t, beforeBackup, backupCalls.Load())
+		// GPT停用后能力发现和筛选都可使用显式配置的JEV备用。
+		require.NoError(t, db.Model(&model.Ability{}).Where("channel_id = ?", screen.Id).Update("enabled", false).Error)
+		defer func() {
+			require.NoError(t, db.Model(&model.Ability{}).Where("channel_id = ?", screen.Id).Update("enabled", true).Error)
+		}()
+		request := httptest.NewRequest(http.MethodGet, "/api/bellobuddy/capabilities", nil)
+		request.Header.Set("Authorization", "Bearer "+sessions[0])
+		response := httptest.NewRecorder()
+		engine.ServeHTTP(response, request)
+		require.Equal(t, 200, response.Code)
+		require.NoError(t, common.Unmarshal(response.Body.Bytes(), &caps))
+		assert.True(t, caps.Data.Screen.Available)
+		assert.Equal(t, []string{service.BelloBuddyScreenModel}, caps.Data.Screen.Models)
+		result := invoke("screen", sessions[0], screenInput, 200, nil)
+		assert.Contains(t, string(result), `"model":"jev-1.14.0"`)
+		assert.Equal(t, beforePrimary, calls.Load())
+		assert.Equal(t, beforeBackup+1, backupCalls.Load())
 	})
 	// 删除/禁用后关联保留，重新登录不能自动生成替代凭据。
 	require.NoError(t, db.Model(internal).Update("status", common.TokenStatusDisabled).Error)

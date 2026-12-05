@@ -43,7 +43,11 @@ const label = "View other accounts' audit logs"
 const description =
   'View audit records from user and admin roles. Root records are always excluded.'
 
-function renderPermissions(viewerRole: number, allowed?: boolean) {
+function renderPermissions(
+  viewerRole: number,
+  allowed?: boolean,
+  resumeUpload = false
+) {
   useAuthStore
     .getState()
     .auth.setUser({ id: 1, username: 'operator', role: viewerRole })
@@ -92,6 +96,7 @@ function renderPermissions(viewerRole: number, allowed?: boolean) {
         success: true,
         data: {
           ...target,
+          resume_upload_enabled: resumeUpload,
           admin_permissions:
             allowed === undefined ? {} : { audit: { read: allowed } },
         },
@@ -194,4 +199,47 @@ it('admin cannot edit the audit permission even when the catalog is available', 
   renderPermissions(10)
   await screen.findByDisplayValue('Managed admin')
   expect(screen.queryByRole('button', { name: label })).not.toBeInTheDocument()
+})
+
+it('administrator explicitly enables the default-off resume upload setting and saves it for this user', async () => {
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true } })
+  renderPermissions(100, false)
+  await screen.findByDisplayValue('Managed admin')
+  const toggle = screen.getByRole('switch', {
+    name: 'Allow resume uploads to DPin',
+  })
+  expect(toggle).not.toBeChecked()
+  await userEvent.click(toggle)
+  expect(toggle).toBeChecked()
+  await userEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+  await waitFor(() =>
+    expect(put).toHaveBeenCalledWith(
+      '/api/user/',
+      expect.objectContaining({ id: 2, resume_upload_enabled: true }),
+      {}
+    )
+  )
+})
+
+it('administrator reads an enabled resume policy and can save it as disabled', async () => {
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true } })
+  renderPermissions(100, false, true)
+  await screen.findByDisplayValue('Managed admin')
+  const toggle = screen.getByRole('switch', {
+    name: 'Allow resume uploads to DPin',
+  })
+  expect(toggle).toBeChecked()
+  await userEvent.click(toggle)
+  await userEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+  await waitFor(() =>
+    expect(put).toHaveBeenCalledWith(
+      '/api/user/',
+      expect.objectContaining({ id: 2, resume_upload_enabled: false }),
+      {}
+    )
+  )
 })
